@@ -33,6 +33,7 @@ pub enum Action {
     Track,
     Play,
     Mute,
+    Volume,
     Seek,
     Full,
     Mini,
@@ -113,6 +114,12 @@ impl Screen {
             Mail => rect(w - p(122), self.bar() + p(14), p(102), p(40)),
             Theme => rect(w - p(62), self.h - p(60), p(40), p(40)),
             Play => rect(p(18), self.h - p(61), p(46), p(46)),
+            Volume => rect(
+                p(114),
+                self.h - p(54),
+                p(94).min(self.w - p(379)).max(0),
+                p(32),
+            ),
             Mute => rect(p(70), self.h - p(58), p(40), p(40)),
             Full => rect(w - p(110), self.h - p(58), p(40), p(40)),
             Mini => rect(w - p(158), self.h - p(58), p(40), p(40)),
@@ -173,8 +180,9 @@ impl Screen {
         let p = |v| self.px(v);
         let w = self.w;
         let r = rect(dirty.left, 0, dirty.right - dirty.left, self.bar());
-        Glass::bar(g, c, self, r);
-        c.fill(rect(0, self.bar() - 1, w, 1), 0xd9dce0);
+        let tone = |light, dark| if state.dark { dark } else { light };
+        Glass::bar(g, c, self, r, state.dark);
+        c.fill(rect(0, self.bar() - 1, w, 1), tone(0xd9dce0, 0x2c3038));
         if matches!(state.hover, Close | Minimize | Maximize) {
             for (a, icon) in [
                 (Close, "\u{e711}"),
@@ -187,20 +195,28 @@ impl Screen {
         let r = self.area(Address);
         let focused = state.focus == Address;
         if focused {
-            c.rounded(inset(r, -2), p(14), 0x88b2e5)
+            c.rounded(inset(r, -2), p(14), tone(0x88b2e5, 0x37567d))
         }
-        c.rounded(r, p(12), if focused { ACCENT } else { 0xd7dbe0 });
-        c.rounded(inset(r, 1), p(11), WHITE);
+        c.rounded(
+            r,
+            p(12),
+            if focused {
+                tone(ACCENT, 0x81baff)
+            } else {
+                tone(0xd7dbe0, 0x373c45)
+            },
+        );
+        c.rounded(inset(r, 1), p(11), tone(WHITE, super::theme::FIELD));
         let (symbol, col) = if state.find || focused {
-            ("\u{e721}", MUTED)
+            ("\u{e721}", tone(MUTED, 0xb3bbc7))
         } else if state.loading {
-            ("\u{e895}", MUTED)
+            ("\u{e895}", tone(MUTED, 0xb3bbc7))
         } else if state.private {
-            ("\u{e72e}", ACCENT)
+            ("\u{e72e}", tone(ACCENT, 0x81baff))
         } else if state.local {
-            ("\u{e80f}", MUTED)
+            ("\u{e80f}", tone(MUTED, 0xb3bbc7))
         } else if state.secure {
-            ("\u{e72e}", 0x168471)
+            ("\u{e72e}", tone(0x168471, 0x72d7ba))
         } else {
             ("\u{e7ba}", 0xc0693a)
         };
@@ -230,7 +246,15 @@ impl Screen {
                 c.rounded(
                     inset(r, p(2)),
                     p(10),
-                    mix(if a == Refresh { WHITE } else { 0xf0f1f3 }, 0xdfe3e8, t),
+                    mix(
+                        if a == Refresh {
+                            tone(WHITE, super::theme::FIELD)
+                        } else {
+                            tone(0xf0f1f3, 0x17191e)
+                        },
+                        tone(0xdfe3e8, 0x373d46),
+                        t,
+                    ),
                 )
             }
             c.icon(
@@ -238,9 +262,9 @@ impl Screen {
                 glyph,
                 p(if a == Refresh { 15 } else { 18 }),
                 if !enabled {
-                    0xa4a9b0
+                    tone(0xa4a9b0, 0x656b75)
                 } else {
-                    mix(0x444b55, ACCENT, t)
+                    mix(tone(0x444b55, 0xe0e4eb), tone(ACCENT, 0x81baff), t)
                 },
             );
         }
@@ -249,9 +273,9 @@ impl Screen {
                 let r = self.area(Tab(i));
                 let active = state.active == i;
                 if active {
-                    c.rounded(r, p(10), WHITE)
+                    c.rounded(r, p(10), tone(WHITE, super::theme::FIELD))
                 } else if matches!(state.hover,Tab(j)|CloseTab(j) if j==i) {
-                    c.rounded(r, p(10), 0xe5e8ec)
+                    c.rounded(r, p(10), tone(0xe5e8ec, 0x30343b))
                 }
                 let mut text = r;
                 text.left += p(9);
@@ -261,7 +285,7 @@ impl Screen {
                         rect(text.left, text.top, p(20), text.bottom - text.top),
                         "\u{e767}",
                         p(14),
-                        ACCENT,
+                        tone(ACCENT, 0x81baff),
                     );
                     text.left += p(21)
                 }
@@ -270,13 +294,13 @@ impl Screen {
                     title,
                     p(13),
                     if active { MEDIUM } else { 0 },
-                    0x333942,
+                    tone(0x333942, 0xf1f4fa),
                 );
                 let close = self.area(CloseTab(i));
                 if state.hover == CloseTab(i) {
-                    c.rounded(inset(close, p(2)), p(6), 0xdadddf)
+                    c.rounded(inset(close, p(2)), p(6), tone(0xdadddf, 0x494e58))
                 }
-                c.icon(close, "\u{e711}", p(11), MUTED);
+                c.icon(close, "\u{e711}", p(11), tone(MUTED, 0xb3bbc7));
             }
         }
         if state.loading {
@@ -289,12 +313,14 @@ impl Screen {
                     2,
                 ),
                 1,
-                ACCENT,
+                tone(ACCENT, 0x81baff),
             )
         }
     }
     pub fn home(self, c: &mut Canvas, state: &Bar, dirty: RECT, g: &Glass) {
         let p = |v| self.px(v);
+        let tone = |light, dark| if state.dark { dark } else { light };
+        let field = tone(WHITE, super::theme::FIELD);
         let mid = self.w / 2;
         g.wallpaper(c, self, dirty);
         let search = self.area(Search);
@@ -323,46 +349,51 @@ impl Screen {
                 "Rustotube",
                 p(44),
                 MEDIUM,
-                0x202b38,
+                tone(0x202b38, 0xeff4fa),
             );
         }
         if intersects(dirty, inset(search, -p(11))) {
             let t = state.motion.level(Submit, state.hover);
-            g.shape(c, self, search, p(30), WHITE, 0.88 + 0.10 * t);
+            g.shape(c, self, search, p(30), field, 0.88 + 0.10 * t);
             if state.focus == Search {
-                c.rounded(search, p(30), ACCENT);
-                c.rounded(inset(search, 2), p(29), WHITE)
+                c.rounded(search, p(30), tone(ACCENT, 0x85bcff));
+                c.rounded(inset(search, 2), p(29), field)
             } else {
                 c.left(
                     self.edit(false),
                     "Поиск в DuckDuckGo или адрес сайта",
                     p(17),
                     0,
-                    0x646d79,
+                    tone(0x646d79, 0xb3bbc9),
                 )
             }
-            c.icon(rect(x + p(7), y, p(46), p(60)), "\u{e721}", p(21), 0x616d7c);
+            c.icon(
+                rect(x + p(7), y, p(46), p(60)),
+                "\u{e721}",
+                p(21),
+                tone(0x616d7c, 0xb3bbc9),
+            );
             let send = inset(self.area(Submit), p(1) - (2. * t) as i32);
             c.rounded(send, p(24), mix(0x397cc2, 0x205b9a, t));
-            c.icon(send, "\u{e72a}", p(20), WHITE);
+            c.icon(send, "\u{e72a}", p(20), field);
         }
         let mail = self.area(Mail);
         if intersects(dirty, mail) {
             if state.hover == Mail {
-                c.rounded(mail, p(20), WHITE);
+                c.rounded(mail, p(20), field);
             }
             c.icon(
                 rect(mail.left + p(6), mail.top, p(30), p(40)),
                 "\u{e715}",
                 p(17),
-                INK,
+                tone(INK, 0xe3e8ef),
             );
             c.left(
                 rect(mail.left + p(43), mail.top, p(56), p(40)),
                 "Почта",
                 p(15),
                 MEDIUM,
-                INK,
+                tone(INK, 0xe3e8ef),
             );
         }
         for i in 0..=state.pins.len() {
@@ -386,9 +417,9 @@ impl Screen {
             let x = (r.left + r.right) / 2;
             let y = r.top + p(5) - p((3. * t) as i32);
             let tile = inset(rect(x - p(30), y, p(60), p(60)), -p((2. * t) as i32));
-            g.shape(c, self, tile, p(17), WHITE, 0.78 + 0.22 * t);
+            g.shape(c, self, tile, p(17), field, 0.78 + 0.22 * t);
             match host {
-                "" => c.icon(tile, "\u{e710}", p(23), ACCENT),
+                "" => c.icon(tile, "\u{e710}", p(23), tone(ACCENT, 0x85bcff)),
                 "youtube.com" => {
                     let cy = (tile.top + tile.bottom) / 2;
                     c.rounded(rect(x - p(19), cy - p(13), p(38), p(26)), p(8), 0xe32b33);
@@ -402,11 +433,11 @@ impl Screen {
                     &title.chars().take(1).collect::<String>().to_uppercase(),
                     p(26),
                     MEDIUM,
-                    INK,
+                    tone(INK, 0xe3e8ef),
                 ),
             }
             let caption = rect(r.left, r.top + p(71), r.right - r.left, p(25));
-            c.text(caption, title, p(14), MEDIUM, 0x414d5b);
+            c.text(caption, title, p(14), MEDIUM, tone(0x414d5b, 0xd8e0ed));
         }
         if self.view() > p(378) {
             let r = self.area(Theme);
@@ -414,14 +445,19 @@ impl Screen {
                 c.rounded(
                     r,
                     p(20),
-                    mix(0xe7edf2, WHITE, state.motion.level(Theme, state.hover)),
+                    mix(
+                        tone(0xe7edf2, 0x252e3c),
+                        tone(WHITE, 0x364254),
+                        state.motion.level(Theme, state.hover),
+                    ),
                 );
-                c.icon(r, "\u{e790}", p(18), 0x435162)
+                c.icon(r, "\u{e790}", p(18), tone(0x435162, 0xd4dce9))
             }
         }
     }
 }
 pub struct Bar<'a> {
+    pub dark: bool,
     pub hover: Action,
     pub focus: Action,
     pub back: bool,

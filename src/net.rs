@@ -941,14 +941,26 @@ impl Remote {
         }
         // The resolver probes the same initial bytes several times. Reuse at most
         // 64 KiB, not the full media file, across those probes and subsequent seeks.
-        let prefix_limit = if self.trailer() != 0 { 262144 } else { 65536 };
         if position < self.prefix.len() as u64 {
             let bytes = &self.prefix[position as usize..];
             let n = bytes.len().min(buf.len());
             buf[..n].copy_from_slice(&bytes[..n]);
             return Ok(n);
         }
-        if self.offset != position || self.offset == self.end {
+        // Retry the uncommitted bytes only. Reuse neither a failed response nor its cursor.
+        for attempt in 0..=2 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(120 * attempt));
+            }
+            match self.read_chunk(position, buf, attempt != 0) {
+                Err(e) if attempt < 2 && e != INVALID => continue,
+                result => return result,
+            }
+        }
+        unreachable!()
+    }
+    fn read_chunk(&mut self, position: u64, buf: &mut [u8], reconnect: bool) -> Result<usize> {
+        if reconnect || self.offset != position || self.offset == self.end {
             let mut next = Self::open(self.request.url.as_str(), position)?;
             if next.length != self.length || next.request.mime != self.request.mime {
                 return Err(INVALID.into());
@@ -970,6 +982,7 @@ impl Remote {
         if n == 0 {
             return Err("Неожиданный конец потока".into());
         }
+        let prefix_limit = if self.trailer() != 0 { 262144 } else { 65536 };
         if position == self.prefix.len() as u64 && self.prefix.len() < prefix_limit {
             self.prefix
                 .extend_from_slice(&buf[..(n as usize).min(prefix_limit - self.prefix.len())]);
@@ -1182,6 +1195,18 @@ mod loopback {
         assert!(req[0].starts_with("GET /first HTTP/"));
         assert!(req[1].starts_with("GET /final?x=1 HTTP/"));
         assert!(!req[1].to_ascii_lowercase().contains("cookie:"));
+    }
+    #[test]
+    fn recover_short_response_at_exact_byte() {
+        let (base,task)=serve(vec![
+            b"HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mpeg\r\nContent-Range: bytes 0-7/8\r\nContent-Length: 8\r\nConnection: close\r\n\r\nABCD".to_vec(),
+            b"HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mpeg\r\nContent-Range: bytes 4-7/8\r\nContent-Length: 4\r\nConnection: close\r\n\r\nEFGH".to_vec()]);
+        let mut input = Remote::connect(&base, "audio/mpeg").unwrap();
+        let mut data = [0; 8];
+        assert_eq!(input.read_at(0, &mut data[..4]).unwrap(), 4);
+        assert_eq!(input.read_at(4, &mut data[4..]).unwrap(), 4);
+        assert_eq!(&data, b"ABCDEFGH");
+        assert!(task.join().unwrap()[1].contains("Range: bytes=4-"));
     }
     #[test]
     fn read_media_slices_and_reuse_prefix() {

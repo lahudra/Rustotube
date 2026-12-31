@@ -9,6 +9,7 @@ pub fn fits(w: u64, h: u64) -> bool {
 }
 #[derive(Default, Clone, Copy)]
 pub struct Resume {
+    pub compat: bool,
     pub quality: u32,
     pub pos: u64,
     pub rate: u32,
@@ -131,7 +132,24 @@ impl Status {
         Some(status)
     }
 }
+fn volume_file() -> Option<std::path::PathBuf> {
+    Some(
+        std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+            .join("Rustotube")
+            .join("volume.txt"),
+    )
+}
+fn load_volume() -> u8 {
+    volume_file()
+        .filter(|p| p.metadata().is_ok_and(|m| m.len() <= 8))
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .filter(|v| *v <= 100)
+        .unwrap_or(35)
+}
 pub struct Player {
+    pub volume: u8,
+    pub adjusting: bool,
     child: Child,
     _job: Job,
     commands: mpsc::SyncSender<String>,
@@ -152,6 +170,11 @@ pub struct Player {
     pub tab: usize,
     pub url: String,
     started: Instant,
+    pub compat: bool,
+    pub scrub: Option<u64>,
+    pub resume_pos: u64,
+    progress: Instant,
+    retried_seek: bool,
 }
 impl Drop for Player {
     fn drop(&mut self) {
@@ -202,14 +225,16 @@ impl Player {
                 }
             })?;
         let (commands, queue) = mpsc::sync_channel::<String>(12);
+        let volume = load_volume();
         let header = format!(
-            "{} {mime}:{}:{}:{}:{}:{} {url}",
+            "{} {mime}:{}:{}:{}:{}:{}:{}:{volume} {url}",
             hwnd as usize,
             resume.quality,
             resume.pos,
             resume.rate,
             resume.paused as u8,
-            resume.muted as u8
+            resume.muted as u8,
+            resume.compat as u8
         );
         thread::Builder::new()
             .name("media-controls".into())
@@ -225,6 +250,8 @@ impl Player {
             })?;
         Ok(Self {
             child,
+            volume,
+            adjusting: false,
             youtube: mime == "video/youtube",
             wanted: resume.quality,
             tracks: Tracks::default(),
@@ -244,7 +271,19 @@ impl Player {
             tab,
             url: url.to_owned(),
             started: Instant::now(),
+            compat: resume.compat,
+            scrub: None,
+            resume_pos: resume.pos,
+            progress: Instant::now(),
+            retried_seek: false,
         })
+    }
+    pub fn save_volume(&self) {
+        if let Some(path) = volume_file()
+            && std::fs::create_dir_all(path.parent().unwrap()).is_ok()
+        {
+            let _ = std::fs::write(path, self.volume.to_string());
+        }
     }
     pub fn send(&self, cmd: &str) {
         let _ = self.commands.try_send(cmd.into());
@@ -255,12 +294,29 @@ impl Player {
             if let Some(e) = data.error.take() {
                 return Err(e);
             }
+            if data.state.pos != self.status.pos || !data.state.playing || self.scrub.is_some() {
+                self.progress = Instant::now();
+                self.retried_seek = false;
+            }
             self.status = data.state;
             if let Some(tracks) = data.tracks.take() {
                 self.tracks = tracks;
             }
             if let Some(cue) = data.cue.take() {
                 self.cue = cue;
+            }
+        }
+        if self.youtube
+            && self.status.playing
+            && self.status.duration > self.status.pos + 1500
+            && self.scrub.is_none()
+        {
+            if self.progress.elapsed() > Duration::from_secs(14) {
+                return Err("Поток остановился".into());
+            }
+            if !self.retried_seek && self.progress.elapsed() > Duration::from_secs(5) {
+                self.send(&format!("seek {}", self.status.pos));
+                self.retried_seek = true;
             }
         }
         if self.status.playing

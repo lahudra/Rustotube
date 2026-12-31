@@ -24,7 +24,7 @@ pub(super) fn trailer(b: &[u8], length: u64) -> Option<Vec<u8>> {
     }
     let (mut time, offset, n) = match word(s, 8)? {
         0 => (word(s, 20)? as u64, word(s, 24)? as u64, 28),
-        1 => (
+        0x0100_0000 => (
             u64::from_be_bytes(s.get(20..28)?.try_into().ok()?),
             u64::from_be_bytes(s.get(28..36)?.try_into().ok()?),
             36,
@@ -95,6 +95,18 @@ mod tests {
         assert_eq!(&t[at + 4..at + 8], b"mfra");
         assert_eq!(&t[at + 40..at + 48], &44u64.to_be_bytes());
         assert_eq!(word(&t, t.len() - 4), Some(67));
+    }
+    #[test]
+    fn version_one_has_64_bit_time_and_offset() {
+        let mut b = index();
+        b[3] = 52;
+        b[8] = 1;
+        b.splice(20..28, [0; 16]);
+        b[23] = 1;
+        let t = trailer(&b, 84).unwrap();
+        let at = word(&t, 0).unwrap() as usize;
+        assert_eq!(&t[at + 32..at + 40], &(1u64 << 32).to_be_bytes());
+        assert_eq!(&t[at + 40..at + 48], &52u64.to_be_bytes());
     }
     #[test]
     fn malformed_index_falls_back() {

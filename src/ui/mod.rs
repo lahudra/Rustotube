@@ -11,6 +11,7 @@ mod pins;
 mod player;
 mod showcase;
 mod tabs;
+mod theme;
 use crate::media;
 use glass::Glass;
 use motion::Motion;
@@ -128,7 +129,8 @@ struct Browser {
     active: usize,
     motion: Motion,
     glass: Option<Glass>,
-    theme: usize,
+    theme: theme::Theme,
+    system_dark: bool,
     pins: Vec<String>,
     address: HWND,
     search: HWND,
@@ -249,7 +251,8 @@ impl Browser {
             active: 0,
             motion: Motion::new(hwnd),
             glass: None,
-            theme: 0,
+            theme: theme::Theme::load(),
+            system_dark: theme::system_dark(),
             pins: pins::load(),
             address,
             search,
@@ -309,6 +312,7 @@ impl Browser {
         readable_url(self.url())
     }
     fn sync_address(&self) {
+        self.color_edits();
         cue(
             self.address,
             if self.find {
@@ -645,6 +649,8 @@ impl Browser {
         self.open(same)
     }
     fn open(&mut self, jump: bool) {
+        self.finish_volume();
+        self.finish_seek(false);
         self.close_challenge();
         self.play_requested = None;
         self.playback_error = None;
@@ -679,7 +685,15 @@ impl Browser {
         self.photos.reset();
         self.page = None;
         unsafe {
-            SetWindowLongPtrW(self.search, GWLP_USERDATA, 0);
+            SetWindowLongPtrW(
+                self.search,
+                GWLP_USERDATA,
+                if self.home() && self.dark() {
+                    theme::FIELD as isize
+                } else {
+                    0
+                },
+            );
         }
         self.attach(None);
         self.layout = Layout::default();
@@ -710,7 +724,7 @@ impl Browser {
             return;
         }
         if home {
-            self.glass.get_or_insert_with(|| Glass::new(self.theme));
+            self.glass = Some(Glass::new(self.dark()));
             self.titles[self.active] = "Стартовая страница".into();
             set_text(self.hwnd, "Rustotube");
             cue(self.search, "Поиск в DuckDuckGo или адрес сайта");
@@ -1092,12 +1106,7 @@ impl Browser {
                 };
                 PostMessageW(self.hwnd, WM_SYSCOMMAND, id as usize, 0);
             },
-            Action::Theme => {
-                self.theme = (self.theme + 1) % 3;
-                self.glass = Some(Glass::new(self.theme));
-                self.motion.restart(self.hwnd, true);
-                self.redraw()
-            }
+            Action::Theme => self.show_themes(),
             Action::Mail => self.account(true),
             Action::SignIn => self.account(false),
             Action::OfficialVideo => self.official_video(),
@@ -1124,7 +1133,7 @@ impl Browser {
                 self.end_media();
                 self.redraw()
             }
-            Action::Seek => {}
+            Action::Seek | Action::Volume => {}
             Action::EndMedia => {
                 self.end_media();
                 if self.index > 0 {
@@ -1281,6 +1290,10 @@ impl Browser {
                     "Изображения: выкл.   ·   Включить"
                 },
             );
+            let themes = self.theme_menu();
+            if !themes.is_null() {
+                AppendMenuW(menu, MF_POPUP, themes as usize, w!("Настройки · Тема"));
+            }
             add(13, &crate::ubo::label());
             add(
                 14,
@@ -1323,6 +1336,7 @@ impl Browser {
             self.photo_ready();
             match id {
                 17 => self.open_profile(),
+                30..=32 => self.choose_theme(id as usize),
                 16 => self.pin_current(),
                 14 => {
                     self.auto_challenge = !self.auto_challenge;
@@ -1467,7 +1481,10 @@ impl Browser {
         let f = unsafe { GetFocus() };
         let home = self.home();
         let playing = self.current_media();
+        let dark = self.dark();
+        let surface = if dark { 0x101114 } else { WHITE };
         let bar = Bar {
+            dark,
             titles: &self.titles,
             active: self.active,
             playing: self.player.as_ref().map(|p| p.tab),
@@ -1528,8 +1545,11 @@ impl Browser {
             if let Some(view) = &self.challenge
                 && !self.embedded()
             {
-                c.fill(dirty, WHITE);
-                c.fill(rect(0, s.bar(), s.w, p(46)), 0xeff3f9);
+                c.fill(dirty, surface);
+                c.fill(
+                    rect(0, s.bar(), s.w, p(46)),
+                    if dark { 0x1b1d22 } else { 0xeff3f9 },
+                );
                 let close = challenge::close_button(s);
                 let resume = challenge::resume_button(s);
                 c.rounded(
@@ -1547,13 +1567,15 @@ impl Browser {
                     &view.label(),
                     p(14),
                     MEDIUM,
-                    INK,
+                    if dark { 0xe3e6eb } else { INK },
                 );
                 c.rounded(
                     close,
                     p(12),
                     if self.hover == Action::Challenge {
                         ACCENT
+                    } else if dark {
+                        0x383d46
                     } else {
                         INK
                     },
@@ -1580,13 +1602,13 @@ impl Browser {
                     return;
                 }
                 let Some(doc) = &self.page else {
-                    c.fill(dirty, WHITE);
+                    c.fill(dirty, surface);
                     c.text(
                         rect(0, s.h / 2, s.w, p(32)),
                         "Загрузка…",
-                        p(18),
-                        MEDIUM,
-                        MUTED,
+                        p(16),
+                        0,
+                        if dark { 0xb6bdc8 } else { MUTED },
                     );
                     return;
                 };
@@ -1796,7 +1818,7 @@ impl Browser {
                     let b = challenge::close_button(s);
                     c.left(
                         rect(p(28), a.top, a.left - p(44), p(34)),
-                        "YouTube   ·   Приватный плеер",
+                        "YouTube   ·   Официальный плеер",
                         p(16),
                         MEDIUM,
                         WHITE,

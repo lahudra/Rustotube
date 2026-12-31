@@ -4,11 +4,20 @@ use std::{
     ffi::c_void,
     fs::File,
     io::{Read, Seek, SeekFrom},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use windows::Win32::{Foundation::*, System::Com::*};
 use windows_core::{HRESULT, Ref, Result, implement};
 
+// A decoder process owns exactly one playback session. A failed separate audio
+// stream need not stop the presentation clock, so report it independently.
+static AUDIO_FAULT: AtomicBool = AtomicBool::new(false);
+pub(super) fn audio_failed() -> bool {
+    AUDIO_FAULT.swap(false, Ordering::Relaxed)
+}
 enum Source {
     Disk(File),
     Http(Box<Remote>),
@@ -19,6 +28,7 @@ struct Cursor {
 }
 #[implement(IStream)]
 struct Bytes {
+    is_audio: bool,
     cursor: Mutex<Cursor>,
     length: u64,
 }
@@ -38,6 +48,7 @@ pub fn open(url: &str, mime: &str) -> std::result::Result<IStream, String> {
         (Source::Http(Box::new(input)), length)
     };
     Ok(Bytes {
+        is_audio: mime == "audio/mp4" && matches!(&source, Source::Http(_)),
         cursor: Mutex::new(Cursor { source, pos: 0 }),
         length,
     }
@@ -75,6 +86,9 @@ impl ISequentialStream_Impl for Bytes_Impl {
                 Source::Http(r) => r.read_at(pos, target).ok(),
             };
             let Some(got) = got else {
+                if self.is_audio {
+                    AUDIO_FAULT.store(true, Ordering::Relaxed);
+                }
                 return STG_E_READFAULT;
             };
             if got == 0 {

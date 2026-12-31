@@ -46,6 +46,10 @@ fn delete_word(edit: HWND) {
 }
 impl Browser {
     fn key(&mut self, k: u16) -> bool {
+        if k == VK_ESCAPE && self.scrubbing() {
+            self.finish_seek(false);
+            return true;
+        }
         if k == VK_ESCAPE && self.screen.full {
             self.exit_full();
             return true;
@@ -188,6 +192,7 @@ impl Browser {
         let x = lp as i16 as i32;
         let y = (lp >> 16) as i16 as i32;
         match msg {
+            WM_SETTINGCHANGE | WM_THEMECHANGED => self.update_theme(),
             WM_TIMER if wp == motion::ANIMATE => self.frame(),
             WM_TIMER if wp == challenge::TIMER => self.check_challenge(),
             WM_TIMER if wp == DOM_TICK => self.dom_tick(),
@@ -286,8 +291,18 @@ impl Browser {
                 }
                 if self.current_media() && inside(self.media_bounds(), x, y) {
                     self.reveal_controls();
-                    if a == Action::Seek {
-                        self.seek(x)
+                    if a == Action::Volume {
+                        self.change_volume(x);
+                        unsafe {
+                            SetCapture(self.hwnd);
+                        }
+                    } else if a == Action::Seek {
+                        self.preview_seek(x);
+                        if self.scrubbing() {
+                            unsafe {
+                                SetCapture(self.hwnd);
+                            }
+                        }
                     } else {
                         self.act(a)
                     }
@@ -375,6 +390,19 @@ impl Browser {
                 }
                 self.redraw()
             }
+            WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE if self.adjusting_volume() => {
+                if msg == WM_LBUTTONUP {
+                    self.change_volume(x);
+                }
+                self.finish_volume();
+            }
+            WM_MOUSEMOVE if self.adjusting_volume() => self.change_volume(x),
+            WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE if self.scrubbing() => {
+                if msg == WM_LBUTTONUP {
+                    self.preview_seek(x);
+                }
+                self.finish_seek(msg == WM_LBUTTONUP);
+            }
             WM_LBUTTONUP | WM_CAPTURECHANGED => {
                 let picked = self.selecting.take();
                 let dragging = self.drag.take().is_some();
@@ -405,6 +433,9 @@ impl Browser {
                     SetCursor(null_mut());
                 }
                 return Some(1);
+            }
+            WM_MOUSEMOVE if self.scrubbing() => {
+                self.preview_seek(x);
             }
             WM_MOUSEMOVE => {
                 if self.screen.full && !self.moved() {
@@ -472,7 +503,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 // EDIT repaints synchronously while APP may already be borrowed.
                 // Store the palette on the child, not in the parent callback.
                 let bg = GetWindowLongPtrW(lp as HWND, GWLP_USERDATA) as u32;
-                if matches!(bg, 0x121212 | 0x191919) {
+                if matches!(bg, 0x121212 | 0x191919 | theme::FIELD) {
                     SetTextColor(wp as _, rgb(WHITE));
                     SetBkColor(wp as _, rgb(bg));
                     SetDCBrushColor(wp as _, rgb(bg));
@@ -570,7 +601,7 @@ pub fn run() {
         }
         app(|a| {
             if a.home() && a.glass.is_none() {
-                a.glass = Some(Glass::new(0));
+                a.glass = Some(Glass::new(a.dark()));
             }
         });
         ShowWindow(hwnd, SW_SHOWMAXIMIZED);
@@ -649,7 +680,9 @@ pub(super) fn overlay(parent: HWND) -> HWND {
             instance,
             null(),
         );
-        if !child.is_null() && SetLayeredWindowAttributes(child, 0, 216, LWA_ALPHA) == 0 {
+        if !child.is_null()
+            && SetLayeredWindowAttributes(child, rgb(player::OVERLAY_KEY), 255, LWA_COLORKEY) == 0
+        {
             DestroyWindow(child);
             return null_mut();
         }

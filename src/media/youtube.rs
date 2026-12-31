@@ -9,6 +9,7 @@ struct Video<'a> {
     mime: &'static str,
     height: u32,
     preference: u8,
+    bitrate: u64,
 }
 fn track<'a>(f: &'a Value, mime: &str, codec: &str) -> Option<&'a str> {
     let ty = f["mimeType"].as_str()?;
@@ -40,6 +41,10 @@ fn video(f: &Value) -> Option<Video<'_>> {
                 mime: mime.trim_end_matches(';'),
                 height: w.min(h) as u32,
                 preference,
+                bitrate: f["averageBitrate"]
+                    .as_u64()
+                    .or_else(|| f["bitrate"].as_u64())
+                    .unwrap_or(0),
             });
         }
     }
@@ -51,6 +56,9 @@ struct Selection<'a> {
     choices: Vec<u32>,
 }
 fn select<'a>(o: &'a Value, id: &str, wanted: u32) -> Result<Selection<'a>, String> {
+    choose(o, id, wanted, false)
+}
+fn choose<'a>(o: &'a Value, id: &str, wanted: u32, compat: bool) -> Result<Selection<'a>, String> {
     if o["playabilityStatus"]["status"] != "OK" || o["videoDetails"]["videoId"] != id {
         return Err("YouTube не разрешил воспроизведение без входа или проверки.".into());
     }
@@ -89,7 +97,7 @@ fn select<'a>(o: &'a Value, id: &str, wanted: u32) -> Result<Selection<'a>, Stri
                 .map(|v| (v, None)),
         )
         .collect();
-    tracks.sort_by_key(|(v, _)| (v.height, v.preference));
+    tracks.sort_by_key(|(v, _)| (v.height, v.preference, v.bitrate));
     let mut choices: Vec<_> = tracks.iter().map(|t| t.0.height).collect();
     choices.dedup();
     choices.truncate(16);
@@ -99,14 +107,24 @@ fn select<'a>(o: &'a Value, id: &str, wanted: u32) -> Result<Selection<'a>, Stri
         choices
             .iter()
             .copied()
-            .rfind(|&h| h <= 720)
+            .rfind(|&h| h <= 1080)
             .or_else(|| choices.first().copied())
             .unwrap_or_default()
     };
+    // Keep resolution first: a low-resolution muxed stream is not a quality upgrade.
+    if compat
+        && let Some((v, _)) = tracks
+            .iter()
+            .filter(|(v, _)| v.height <= target && v.preference == 4)
+            .max_by_key(|(v, a)| (v.height, a.is_none()))
+    {
+        let height = v.height;
+        tracks.retain(|(v, _)| v.preference == 4 && v.height == height);
+    }
     let (video, audio) = tracks
         .into_iter()
         .rev()
-        .find(|t| t.0.height == target)
+        .find(|t| t.0.height == target || (compat && t.0.height <= target))
         .ok_or("Нет доступной дорожки этого качества. Попробуйте другое разрешение.")?;
     Ok(Selection {
         video,
@@ -157,7 +175,7 @@ fn captions(o: &Value, id: &str) -> Vec<(String, url::Url)> {
     result.truncate(32);
     result
 }
-pub fn open(url: &str, wanted: u32) -> Result<Input, String> {
+pub fn open(url: &str, wanted: u32, compat: bool) -> Result<Input, String> {
     let u = net::web(url, None)?;
     let id = u
         .query_pairs()
@@ -174,7 +192,11 @@ pub fn open(url: &str, wanted: u32) -> Result<Input, String> {
         video,
         audio,
         choices,
-    } = select(&obj, &id, wanted)?;
+    } = if compat {
+        choose(&obj, &id, wanted, true)?
+    } else {
+        select(&obj, &id, wanted)?
+    };
     Ok(Input {
         video: super::stream::open(video.url, video.mime)?,
         audio: audio
@@ -199,10 +221,15 @@ mod tests {
             {"mimeType":"audio/mp4; codecs=mp4a.40.2","url":base,"audioTrack":{"audioIsDefault":true}}
         ]}});
         let pick = select(&o, "demo", 0).unwrap();
-        assert_eq!((pick.video.url, pick.audio), (base, Some(base)));
+        assert_eq!(pick.video.height, 1080);
+        assert_eq!(pick.audio, Some(base));
         assert_eq!(pick.choices, [720, 1080]);
         assert_eq!(select(&o, "demo", 1080).unwrap().video.height, 1080);
         assert!(select(&o, "demo", 2160).is_err());
+        o["streamingData"]["formats"] = json!([{"mimeType":"video/mp4; codecs=avc1,mp4a.40.2","width":640,"height":360,"url":base}]);
+        let safe = choose(&o, "demo", 720, true).unwrap();
+        assert_eq!(safe.video.height, 720);
+        assert!(safe.audio.is_some());
         let vp = json!({"width":3840,"height":2160,"fps":60,"mimeType":"video/webm; codecs=vp09.00.51.08","url":base});
         assert_eq!(video(&vp).unwrap().mime, "video/webm");
         assert!(select(&o, "wrong", 0).is_err());

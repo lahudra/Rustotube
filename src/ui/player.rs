@@ -2,6 +2,18 @@ use super::*;
 use crate::engine::BOLD;
 use crate::media::Player;
 pub const TICK: usize = 71;
+pub(super) const OVERLAY_KEY: u32 = 0x090909;
+fn seek_position(x: i32, r: RECT, duration: u64) -> u64 {
+    let span = (r.right - r.left - 1).max(1);
+    duration * (x - r.left).clamp(0, span) as u64 / span as u64
+}
+#[test]
+fn seek_is_relative_to_surface_and_clamped() {
+    let r = rect(30, 0, 101, 20);
+    assert_eq!(seek_position(-100, r, 60000), 0);
+    assert_eq!(seek_position(80, r, 60000), 30000);
+    assert_eq!(seek_position(150, r, 60000), 60000);
+}
 fn time(ms: u64) -> String {
     let s = ms / 1000;
     if s < 3600 {
@@ -15,6 +27,8 @@ impl Browser {
         !self.modes.mini && self.player.as_ref().is_some_and(|p| p.tab == self.active)
     }
     pub fn end_media(&mut self) {
+        self.finish_volume();
+        self.finish_seek(false);
         self.exit_full();
         self.modes.mini = false;
         self.screen.clean = false;
@@ -190,6 +204,32 @@ impl Browser {
                 self.switch_stream(resume, None);
                 return;
             }
+            let decoder_failure = e.starts_with("Ошибка плеера")
+                || e == "Поток остановился"
+                || e.starts_with("Плеер не смог открыть")
+                || e.starts_with("Плеер остановлен.");
+            if p.youtube && !p.compat && decoder_failure {
+                let resume = media::Resume {
+                    compat: true,
+                    quality: p.wanted.min(1080),
+                    pos: p.status.pos,
+                    rate: p.status.rate,
+                    paused: false,
+                    muted: p.status.muted,
+                };
+                self.switch_stream(resume, None);
+                return;
+            }
+            // Only a user-started foreground watch page may use the official iframe.
+            // Do not spawn another runtime after a memory or security failure.
+            let official = p.youtube
+                && (decoder_failure
+                    || e.contains("HTTP 403")
+                    || e.starts_with("Нет доступной дорожки"));
+            let position = p
+                .status
+                .pos
+                .max(if !p.status.ready { p.resume_pos } else { 0 });
             let tab = if self.modes.mini { usize::MAX } else { p.tab };
             self.end_media();
             if tab == usize::MAX {
@@ -202,6 +242,9 @@ impl Browser {
                     self.index -= 1;
                 }
                 self.playback_error = Some(e);
+                if official {
+                    self.official_at(position);
+                }
                 self.redraw()
             } else if tab == self.active {
                 self.show_doc(
@@ -231,15 +274,76 @@ impl Browser {
             }
         }
     }
-    pub fn seek(&self, x: i32) {
-        if let Some(p) = &self.player {
-            let bounds = self.media_bounds();
-            let mut r = self.media_screen(bounds).area(Action::Seek);
-            r.left += bounds.left;
-            r.right += bounds.left;
-            let w = (r.right - r.left).max(1);
-            let pos = p.status.duration * (x - r.left).clamp(0, w) as u64 / w as u64;
-            p.send(&format!("seek {pos}"));
+    pub(super) fn adjusting_volume(&self) -> bool {
+        self.player.as_ref().is_some_and(|p| p.adjusting)
+    }
+    pub(super) fn change_volume(&mut self, x: i32) {
+        let bounds = self.media_bounds();
+        let r = self.media_screen(bounds).area(Action::Volume);
+        if let Some(p) = &mut self.player {
+            let level = seek_position(x - bounds.left, r, 100) as u8;
+            if p.volume != level || !p.adjusting {
+                p.volume = level;
+                p.send(&format!("volume {level}"));
+            }
+            p.adjusting = true;
+            self.hover = Action::Volume;
+            if p.video && !self.overlay.is_null() {
+                self.redraw_overlay()
+            } else {
+                self.redraw()
+            }
+        }
+    }
+    pub(super) fn finish_volume(&mut self) {
+        if let Some(p) = &mut self.player
+            && std::mem::take(&mut p.adjusting)
+        {
+            unsafe {
+                ReleaseCapture();
+            }
+            p.save_volume();
+            self.reveal_controls();
+            self.redraw_overlay();
+            self.redraw();
+        }
+    }
+    pub(super) fn scrubbing(&self) -> bool {
+        self.player.as_ref().is_some_and(|p| p.scrub.is_some())
+    }
+    pub(super) fn preview_seek(&mut self, x: i32) {
+        let bounds = self.media_bounds();
+        let r = self.media_screen(bounds).area(Action::Seek);
+        if let Some(p) = &mut self.player
+            && p.status.duration > 0
+        {
+            let begin = p.scrub.is_none();
+            p.scrub = Some(seek_position(x - bounds.left, r, p.status.duration));
+            self.hover = Action::Seek;
+            if p.video && !self.overlay.is_null() {
+                if begin {
+                    self.position_video();
+                }
+                self.redraw_overlay()
+            } else {
+                self.redraw()
+            }
+        }
+    }
+    pub(super) fn finish_seek(&mut self, commit: bool) {
+        if let Some(p) = &mut self.player
+            && let Some(pos) = p.scrub.take()
+        {
+            if commit {
+                p.send(&format!("seek {pos}"));
+            }
+            unsafe {
+                ReleaseCapture();
+            }
+            self.reveal_controls();
+            self.position_video();
+            self.redraw_overlay();
+            self.redraw();
         }
     }
     pub fn skip(&self, delta: i64) {
@@ -261,7 +365,10 @@ pub fn draw(c: &mut Canvas, s: Screen, player: &Player, title: &str, hover: Acti
     let mid = w / 2;
     let top = h - panel(s, player);
     let y = (s.bar() + top) / 2;
-    let status = player.status;
+    let mut status = player.status;
+    if let Some(pos) = player.scrub {
+        status.pos = pos;
+    }
     let bottom = h - p(94);
     let muted = 0xbbc3cd;
     if dirty.top < top {
@@ -281,7 +388,7 @@ pub fn draw(c: &mut Canvas, s: Screen, player: &Player, title: &str, hover: Acti
             );
         }
     }
-    let dark = 0x090909;
+    let dark = OVERLAY_KEY;
     let selected = 0xf5f5f6;
     let accent = 0xff0033;
     c.fill(rect(0, top, w, h - top), dark);
@@ -290,7 +397,7 @@ pub fn draw(c: &mut Canvas, s: Screen, player: &Player, title: &str, hover: Acti
             .local
             .as_ref()
             .map_or(player.cue.as_str(), |t| t.at(status.pos));
-        c.fill(rect(0, top, w, p(58)), 0x090a0c);
+        c.fill(rect(0, top, w, p(58)), OVERLAY_KEY);
         let width = (w - p(42)).min(p(1240));
         c.subtitle(
             rect(mid - width / 2, top + p(3), width, p(53)),
@@ -364,15 +471,55 @@ pub fn draw(c: &mut Canvas, s: Screen, player: &Player, title: &str, hover: Acti
     let width = (status.pos.min(status.duration) * (r.right - r.left).max(0) as u64
         / status.duration.max(1)) as i32;
     c.rounded(rect(r.left, center - p(2), width, p(4)), p(2), accent);
+    if player.scrub.is_some() && w >= p(110) && center >= p(40) && !player.settings && !player.cc {
+        let left = (r.left + width - p(46)).clamp(p(4), w - p(96));
+        let bubble = rect(left, center - p(36), p(92), p(28));
+        c.rounded(bubble, p(8), 0x16171a);
+        c.text(bubble, &time(status.pos), p(14), MEDIUM, WHITE);
+    }
     let rad = p(if hover == Seek { 8 } else { 6 });
     c.rounded(
         rect(r.left + width - rad, center - rad, rad * 2, rad * 2),
         rad,
         accent,
     );
+    let v = s.area(Volume);
+    let cy = h - p(38);
+    let length = v.right - v.left;
+    if length > 0 {
+        let fill = if status.muted {
+            0
+        } else {
+            length * i32::from(player.volume) / 100
+        };
+        c.rounded(rect(v.left, cy - p(2), length, p(4)), p(2), 0x65676c);
+        if fill > 0 {
+            c.rounded(rect(v.left, cy - p(2), fill, p(4)), p(2), WHITE);
+        }
+        let rad = if hover == Volume || player.adjusting {
+            p(7)
+        } else {
+            p(5)
+        };
+        c.rounded(
+            rect(v.left + fill - rad, cy - rad, rad * 2, rad * 2),
+            rad,
+            WHITE,
+        );
+    }
+    let text = if player.adjusting || hover == Volume {
+        format!("{}%", player.volume)
+    } else {
+        format!("{}  /  {}", time(status.pos), time(status.duration))
+    };
     c.left(
-        rect(p(121), h - p(58), p(154), p(40)),
-        &format!("{}  /  {}", time(status.pos), time(status.duration)),
+        rect(
+            v.right + p(14),
+            h - p(58),
+            p(154).min(w - v.right - p(276)).max(0),
+            p(40),
+        ),
+        &text,
         p(14),
         MEDIUM,
         WHITE,
@@ -390,7 +537,7 @@ pub fn draw(c: &mut Canvas, s: Screen, player: &Player, title: &str, hover: Acti
         format!("{}{quality}   ·   {}", player.note, speed(status.rate),)
     };
     c.text(
-        rect(p(262), h - p(58), (w - p(530)).max(0), p(40)),
+        rect(p(376), h - p(58), (w - p(644)).max(0), p(40)),
         &label,
         p(13),
         MEDIUM,
@@ -405,7 +552,14 @@ pub fn draw(c: &mut Canvas, s: Screen, player: &Player, title: &str, hover: Acti
                 "\u{e768}"
             },
         ),
-        (Mute, if status.muted { "\u{e74f}" } else { "\u{e767}" }),
+        (
+            Mute,
+            if status.muted || player.volume == 0 {
+                "\u{e74f}"
+            } else {
+                "\u{e767}"
+            },
+        ),
         (Captions, "CC"),
         (Settings, "\u{e713}"),
         (Mini, "\u{e8a7}"),
@@ -432,8 +586,13 @@ pub fn draw(c: &mut Canvas, s: Screen, player: &Player, title: &str, hover: Acti
     }
 }
 pub(super) fn panel(s: Screen, player: &Player) -> i32 {
-    s.px(if s.clean { 0 } else { 94 }
-        + if player.cc { 58 } else { 0 }
+    s.px(if s.clean {
+        0
+    } else if player.scrub.is_some() && !player.settings && !player.cc {
+        124
+    } else {
+        94
+    } + if player.cc { 58 } else { 0 }
         + if player.settings { 98 } else { 0 })
 }
 fn panel_left(s: Screen) -> i32 {
@@ -469,7 +628,9 @@ pub fn hit(s: Screen, player: &Player, x: i32, y: i32) -> Action {
     if s.clean {
         return Play;
     }
-    for a in [Play, Mute, Settings, Captions, Mini, Full, EndMedia, Seek] {
+    for a in [
+        Play, Mute, Volume, Settings, Captions, Mini, Full, EndMedia, Seek,
+    ] {
         if inside(s.area(a), x, y) {
             return a;
         }
@@ -489,6 +650,12 @@ impl Browser {
         let Some(mut old) = self.player.take() else {
             return;
         };
+        if old.adjusting {
+            old.save_volume();
+            unsafe {
+                ReleaseCapture();
+            }
+        }
         let tab = old.tab;
         let url = std::mem::take(&mut old.url);
         let local = old.local.take();
@@ -505,7 +672,9 @@ impl Browser {
                 p.language = lang;
                 p.settings = settings;
                 p.fallback = fallback;
-                if fallback.is_none() {
+                if resume.compat {
+                    p.note = "Совместимый поток · ".into();
+                } else if fallback.is_none() {
                     p.note = "Возврат к прежнему качеству   ·   ".into();
                 }
                 if let Some(language) = &p.language {
@@ -550,6 +719,7 @@ impl Browser {
             Action::Rate(v) => p.send(&format!("rate {v}")),
             Action::Quality(quality) if p.youtube && p.status.ready && p.wanted != quality => {
                 let prev = media::Resume {
+                    compat: p.compat,
                     pos: p.status.pos,
                     quality: p.wanted,
                     rate: p.status.rate,
@@ -561,7 +731,7 @@ impl Browser {
                         .sizes
                         .iter()
                         .rev()
-                        .find(|&&x| x <= 720)
+                        .find(|&&x| x <= 1080)
                         .copied()
                         .unwrap_or_default()
                 } else {
@@ -570,7 +740,14 @@ impl Browser {
                 if target == p.status.height.min(p.status.width) {
                     p.wanted = quality;
                 } else {
-                    self.switch_stream(media::Resume { quality, ..prev }, Some(prev));
+                    self.switch_stream(
+                        media::Resume {
+                            quality,
+                            compat: false,
+                            ..prev
+                        },
+                        Some(prev),
+                    );
                     return;
                 }
             }

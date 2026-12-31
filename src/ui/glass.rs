@@ -10,18 +10,16 @@ fn smooth(t: f32) -> f32 {
     t * t * (3. - 2. * t)
 }
 impl Glass {
-    pub fn new(theme: usize) -> Self {
+    pub fn new(dark: bool) -> Self {
         Self {
-            palette: match theme {
-                1 => [
-                    0xf6f1ea, 0xf2cfac, 0xe5dcd1, 0xdac9ba, 0xc2afa4, 0xa28f89, 0x71696c,
-                ],
-                2 => [
-                    0xeff4ef, 0xf4dfbc, 0xdbe6df, 0xc3d6cf, 0xa1bfba, 0x799e9c, 0x486c72,
-                ],
-                _ => [
+            palette: if dark {
+                [
+                    0x111419, 0xc8d6e9, 0x283444, 0x222e3e, 0x1c2736, 0x17202c, 0x0e141e,
+                ]
+            } else {
+                [
                     0xeff3f7, 0xf7dcc5, 0xdbe5ef, 0xc4d6e5, 0x9fb8cf, 0x7492af, 0x496782,
-                ],
+                ]
             },
         }
     }
@@ -188,8 +186,12 @@ impl Glass {
             c.image(rect(r.left, y, w, end - y), w, end - y, &buf)
         }
     }
-    pub fn bar(g: Option<&Self>, c: &Canvas, s: Screen, r: RECT) {
-        let base = g.map_or(0xf6f6f7, |g| mix(g.palette[0], WHITE, 0.38));
+    pub fn bar(g: Option<&Self>, c: &Canvas, s: Screen, r: RECT, dark: bool) {
+        let base = if dark {
+            0x17191e
+        } else {
+            g.map_or(0xf6f6f7, |g| mix(g.palette[0], WHITE, 0.38))
+        };
         c.fill(r, base);
         if r.right < s.w - s.px(84) {
             return;
@@ -243,7 +245,11 @@ impl Glass {
             }
             let v = (dy / h + 1.) * 0.5;
             let mut color = mix(self.palette[0], tint, alpha);
-            color = mix(color, WHITE, (1.5 + dist).clamp(0., 1.) * (0.82 - 0.57 * v));
+            color = mix(
+                color,
+                if tint == WHITE { WHITE } else { 0x424955 },
+                (1.5 + dist).clamp(0., 1.) * (0.82 - 0.57 * v),
+            );
             mix(base, color, 0.5 - dist)
         });
     }

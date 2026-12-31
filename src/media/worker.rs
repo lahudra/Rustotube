@@ -52,9 +52,15 @@ fn play(window: usize, mime: &str, url: &str) -> Result<(), String> {
             rate: opts.next().and_then(|s| s.parse().ok()).unwrap_or(100),
             paused: opts.next() == Some("1"),
             muted: opts.next() == Some("1"),
+            compat: opts.next() == Some("1"),
         };
+        let volume = opts
+            .next()
+            .and_then(|s| s.parse::<u8>().ok())
+            .unwrap_or(35)
+            .min(100);
         let (mime, input, audio, cc) = if mime == "video/youtube" {
-            let t = super::youtube::open(url, resume.quality)?;
+            let t = super::youtube::open(url, resume.quality, resume.compat)?;
             send(&format!(
                 "tracks {}|{}",
                 t.choices
@@ -72,7 +78,7 @@ fn play(window: usize, mime: &str, url: &str) -> Result<(), String> {
         } else {
             (mime, super::stream::open(url, mime)?, None, Vec::new())
         };
-        unsafe { session(window, mime, input, audio, resume, cc) }
+        unsafe { session(window, mime, input, audio, resume, cc, volume) }
             .map_err(|e| format!("Ошибка плеера 0x{:08X}", e.code().0))
     })();
     unsafe { CoUninitialize() };
@@ -85,6 +91,7 @@ unsafe fn session(
     audio: Option<IStream>,
     resume: super::Resume,
     cc: Vec<(String, url::Url)>,
+    volume: u8,
 ) -> windows_core::Result<()> {
     unsafe {
         let mut player = None;
@@ -192,6 +199,8 @@ unsafe fn session(
         let id = &MFP_POSITIONTYPE_100NS;
         let mut started = false;
         let mut pending = Some(resume);
+        let separate_audio = audio && video;
+        let mut audio_repair = None;
         let mut captions = Subtitles::default();
         loop {
             let mut msg = MSG::default();
@@ -201,9 +210,10 @@ unsafe fn session(
             }
             let state = p.GetState()?;
             if state == MFP_MEDIAPLAYER_STATE_EMPTY && started {
-                return Err(MF_E_UNSUPPORTED_FORMAT.into());
+                return Err(MF_E_INVALIDREQUEST.into());
             }
             if state != MFP_MEDIAPLAYER_STATE_EMPTY && !started {
+                let _ = p.SetVolume(volume as f32 / 100.);
                 if resume.muted {
                     let _ = p.SetMute(true);
                 }
@@ -235,6 +245,20 @@ unsafe fn session(
                 };
                 let pos = ms(p.GetPosition(id));
                 let duration = ms(p.GetDuration(id));
+                // Recover a failed audio range even when video is still advancing.
+                if separate_audio
+                    && state == MFP_MEDIAPLAYER_STATE_PLAYING
+                    && super::stream::audio_failed()
+                {
+                    if audio_repair.is_some_and(|last: std::time::Instant| {
+                        last.elapsed() < Duration::from_secs(30)
+                    }) {
+                        return Err(MF_E_NET_READ.into());
+                    }
+                    audio_repair = Some(std::time::Instant::now());
+                    let at = p.GetPosition(id)?;
+                    p.SetPosition(id, &at)?;
+                }
                 let muted = p.GetMute().is_ok_and(|m| m.as_bool());
                 captions.update(pos);
                 let rate = (p.GetRate().unwrap_or(1.) * 100.).round() as u32;
@@ -266,6 +290,16 @@ unsafe fn session(
                         }
                     }
                     _ => {
+                        if let Some(level) = cmd
+                            .strip_prefix("volume ")
+                            .and_then(|s| s.parse::<u8>().ok())
+                            .filter(|v| *v <= 100)
+                        {
+                            let _ = p.SetVolume(level as f32 / 100.);
+                            if level > 0 && p.GetMute().is_ok_and(|m| m.as_bool()) {
+                                let _ = p.SetMute(false);
+                            }
+                        }
                         if let Some(lang) = cmd.strip_prefix("cc ") {
                             captions.select(&cc, lang);
                         }

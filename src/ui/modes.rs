@@ -162,10 +162,9 @@ impl Browser {
                 .modes
                 .last
                 .is_some_and(|at| at.elapsed() > Duration::from_secs(2))
-            && self
-                .player
-                .as_ref()
-                .is_some_and(|p| p.video && p.status.playing && !p.settings)
+            && self.player.as_ref().is_some_and(|p| {
+                p.video && p.status.playing && !p.settings && !p.adjusting && p.scrub.is_none()
+            })
         {
             self.screen.clean = true;
             self.hover = Action::None;

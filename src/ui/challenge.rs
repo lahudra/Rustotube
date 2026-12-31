@@ -106,13 +106,13 @@ const EMBED_HOST: &str = "player.rustotube.example";
 const EMBED_PAGE: &str = "https://player.rustotube.example/watch.html";
 // A private local document for the standard, privacy-enhanced YouTube iframe.
 // No URL parameters, profile files, page scripts or host bridge in this document.
-fn player_html(watch: &Url) -> Option<String> {
+fn player_html(watch: &Url, start: u32) -> Option<String> {
     if watch.origin().ascii_serialization() != "https://www.youtube.com" || watch.path() != "/watch"
     {
         return None;
     }
     let (_, id) = watch.query_pairs().find(|(key, _)| key == "v")?;
-    crate::engine::youtube::valid(&id).then(||format!(r#"<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; frame-src https://www.youtube-nocookie.com; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><style>html,body,iframe{{margin:0;width:100%;height:100%;display:block;border:0;background:black}}</style></head><body><iframe title="YouTube" allow="encrypted-media; fullscreen" referrerpolicy="strict-origin-when-cross-origin" src="https://www.youtube-nocookie.com/embed/{id}?playsinline=1" allowfullscreen></iframe></body></html>"#))
+    crate::engine::youtube::valid(&id).then(||format!(r#"<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; frame-src https://www.youtube-nocookie.com; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><style>html,body,iframe{{margin:0;width:100%;height:100%;display:block;border:0;background:black}}</style></head><body><iframe title="YouTube" allow="autoplay; encrypted-media; fullscreen" referrerpolicy="strict-origin-when-cross-origin" src="https://www.youtube-nocookie.com/embed/{id}?playsinline=1&amp;autoplay=1&amp;start={start}" allowfullscreen></iframe></body></html>"#))
 }
 impl Purpose {
     // Only explicit account actions can access a durable user data folder.
@@ -163,10 +163,12 @@ pub(super) struct View {
     touched: Cell<Instant>,
     hwnd: HWND,
     bounds: Cell<Bounds>,
+    dark: Cell<bool>,
     controller: RefCell<Option<ICoreWebView2Controller>>,
     started: Instant,
     signal: Cell<Option<&'static str>>,
     profile: Rc<Profile>,
+    pressure: Cell<u8>,
     usage: Cell<Usage>,
     configured: RefCell<Vec<u32>>,
 }
@@ -180,7 +182,13 @@ impl Drop for View {
     }
 }
 impl View {
-    fn create(hwnd: HWND, s: Screen, url: Url, purpose: Purpose) -> WinResult<Rc<Self>> {
+    fn create(
+        hwnd: HWND,
+        s: Screen,
+        url: Url,
+        purpose: Purpose,
+        start: u32,
+    ) -> WinResult<Rc<Self>> {
         init()?;
         let (folder, temporary) = if let Some(name) = purpose.profile() {
             let base = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(E_FAIL)?);
@@ -198,8 +206,11 @@ impl View {
             if purpose == Purpose::Embed {
                 let content = dir.path().join("local-player");
                 std::fs::create_dir(&content).map_err(|_| E_FAIL)?;
-                std::fs::write(content.join("watch.html"), player_html(&url).ok_or(E_FAIL)?)
-                    .map_err(|_| E_FAIL)?;
+                std::fs::write(
+                    content.join("watch.html"),
+                    player_html(&url, start).ok_or(E_FAIL)?,
+                )
+                .map_err(|_| E_FAIL)?;
             }
 
             (dir.path().to_owned(), Some(dir))
@@ -219,10 +230,12 @@ impl View {
             fullscreen: Cell::new(None),
             touched: Cell::new(Instant::now()),
             bounds: Cell::new(bounds(s)),
+            dark: Cell::new(false),
             controller: RefCell::new(None),
             started: Instant::now(),
             signal: Cell::new(None),
             profile: profile.clone(),
+            pressure: Cell::new(0),
             usage: Cell::new(Usage::default()),
             configured: RefCell::new(Vec::new()),
         });
@@ -291,10 +304,42 @@ impl View {
             env.CreateCoreWebView2ControllerWithOptions(Window(self.hwnd), &opts, &handler)
         }
     }
+    fn colors(&self, c: &ICoreWebView2Controller) {
+        let dark = self.dark.get();
+        let shade = if dark { 16 } else { 255 };
+        unsafe {
+            if let Ok(ctrl) = c.cast::<ICoreWebView2Controller2>() {
+                let _ = ctrl.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
+                    A: 255,
+                    R: shade,
+                    G: shade,
+                    B: shade,
+                });
+            }
+            if let Ok(profile) = c
+                .CoreWebView2()
+                .and_then(|web| web.cast::<ICoreWebView2_13>())
+                .and_then(|v| v.Profile())
+            {
+                let _ = profile.SetPreferredColorScheme(if dark {
+                    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK
+                } else {
+                    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT
+                });
+            }
+        }
+    }
+    pub(super) fn apply_theme(&self, dark: bool) {
+        self.dark.set(dark);
+        if let Some(c) = self.controller.borrow().as_ref() {
+            self.colors(c);
+        }
+    }
     fn configure(self: &Rc<Self>, c: &ICoreWebView2Controller, url: &Url) -> WinResult<()> {
         // All COM calls and events stay on the UI STA. Fail closed if the
         // installed runtime does not support the required restrictions.
         unsafe {
+            self.colors(c);
             c.SetBounds(self.bounds.get())?;
             c.cast::<ICoreWebView2Controller4>()?
                 .SetAllowExternalDrop(false)?;
@@ -685,6 +730,32 @@ fn signal(view: &Weak<View>, msg: &'static str) {
         v.signal.set(Some(msg))
     }
 }
+fn over_budget(persistent: bool, bytes: usize, strikes: &Cell<u8>) -> bool {
+    use crate::isolation::MIB;
+    if !persistent {
+        return bytes > 350 * MIB;
+    }
+    // Allow short navigation spikes, but not sustained pressure or runaway allocation.
+    strikes.set(if bytes > 384 * MIB {
+        strikes.get().saturating_add(1)
+    } else {
+        0
+    });
+    bytes > 400 * MIB || strikes.get() >= 4
+}
+#[test]
+fn profile_budget_has_a_short_grace_period() {
+    use crate::isolation::MIB;
+    let n = Cell::new(0);
+    assert!(over_budget(false, 351 * MIB, &n));
+    for _ in 0..3 {
+        assert!(!over_budget(true, 390 * MIB, &n));
+    }
+    assert!(over_budget(true, 390 * MIB, &n));
+    assert!(!over_budget(true, 380 * MIB, &n));
+    assert_eq!(n.get(), 0);
+    assert!(over_budget(true, 401 * MIB, &n));
+}
 fn bounds(s: Screen) -> Bounds {
     Bounds {
         top: s.bar() + s.px(46),
@@ -731,6 +802,9 @@ impl Browser {
         self.start_view(url, Purpose::Check);
     }
     pub(super) fn official_video(&mut self) {
+        self.official_at(0);
+    }
+    pub(super) fn official_at(&mut self, pos: u64) {
         if !self.poster() || self.player.is_some() {
             return;
         }
@@ -741,7 +815,7 @@ impl Browser {
         else {
             return;
         };
-        self.start_view(u, Purpose::Embed);
+        self.start_view_at(u, Purpose::Embed, (pos / 1000).min(u32::MAX as u64) as u32);
     }
     pub(super) fn account(&mut self, mail: bool) {
         let (uri, purpose) = if mail {
@@ -778,6 +852,9 @@ impl Browser {
         self.start_view(url, purpose);
     }
     fn start_view(&mut self, url: Url, purpose: Purpose) {
+        self.start_view_at(url, purpose, 0);
+    }
+    fn start_view_at(&mut self, url: Url, purpose: Purpose, start: u32) {
         if self.challenge.is_some() {
             return;
         }
@@ -805,8 +882,9 @@ impl Browser {
             ShowWindow(self.search, SW_HIDE);
             SetFocus(self.hwnd);
         }
-        match View::create(self.hwnd, self.screen, url, purpose) {
+        match View::create(self.hwnd, self.screen, url, purpose, start) {
             Ok(view) if unsafe { SetTimer(self.hwnd, TIMER, 500, None) } != 0 => {
+                view.apply_theme(self.dark());
                 set_text(self.address, &view.origin());
                 view.resize(self.screen, self.media_bounds());
                 self.challenge = Some(view);
@@ -850,13 +928,14 @@ impl Browser {
         let is_check = v.purpose == Purpose::Check;
         let reason = if is_check && v.touched.get().elapsed().as_secs() >= IDLE {
             Some("Приватная панель закрыта после пяти минут бездействия.")
-        } else if v
-            .usage
-            .get()
-            .private
-            .max(v.usage.get().working + crate::script::script_bytes())
-            > 350 * crate::isolation::MIB
-        {
+        } else if over_budget(
+            v.purpose.profile().is_some(),
+            v.usage
+                .get()
+                .private
+                .max(v.usage.get().working + crate::script::script_bytes()),
+            &v.pressure,
+        ) {
             Some("Панель закрыта: превышен лимит памяти.")
         } else if elapsed >= START_TIMEOUT && v.controller.borrow().is_none() {
             Some(UNAVAILABLE)
@@ -900,13 +979,18 @@ fn only_same_origin_https() {
 #[test]
 fn embed_contains_only_a_validated_video_id() {
     let u = allowed("https://www.youtube.com/watch?v=abc_DEF-123&x=secret").unwrap();
-    let html = player_html(&u).unwrap();
+    let html = player_html(&u, 123).unwrap();
+    assert!(html.contains("start=123"));
     assert!(html.contains("/embed/abc_DEF-123?"));
     assert!(!html.contains("secret"));
     assert!(Purpose::Embed.permits(&u.origin(), EMBED_PAGE));
     assert!(!Purpose::Embed.permits(&u.origin(), u.as_str()));
     assert!(
-        player_html(&allowed("https://www.youtube.com/watch?v=abc%22onclick").unwrap()).is_none()
+        player_html(
+            &allowed("https://www.youtube.com/watch?v=abc%22onclick").unwrap(),
+            0
+        )
+        .is_none()
     );
 }
 #[test]
