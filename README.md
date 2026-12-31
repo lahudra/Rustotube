@@ -67,7 +67,7 @@ There are no default pins. The five optional shortcuts are stored as **plain URL
 WebView2 manages cookie encryption using Windows protection. Rustotube does not export cookies, save passwords, or turn session-only cookies into permanent ones. The runtime also stores site data and metadata; **the entire profile is not encrypted**. HTTP and media disk caches each request a 1 MiB limit, not a cap on all site data. Closing a panel is not signing out. Sign out on the site, or close Rustotube, wait for its WebView2 processes to exit and remove the appropriate folder under `%LOCALAPPDATA%\Rustotube\Profiles` (Google or Sites) to reset all its data. Protect the Windows account. Do not use persistent profiles on shared computers.
 
 ## Memory and performance
-<img width="1919" height="1079" alt="image" src="https://github.com/user-attachments/assets/f87fd890-f95c-4528-9c55-405a7c87d7d0" />
+<img width="1919" height="1079" alt="image" src="https://github.com/user-attachments/assets/a2e5a3ee-bc60-44cf-a025-95881c9ec11c" />
 
 Historical 0.12.0 samples on Windows 11 x64, release build, **4,353,536 bytes**. The following are separate one-time samples from `tools/measure.ps1`, not promises about arbitrary sites. The script sums working sets and private commit across the browser and its live descendants, including WebView2 where present.
 
