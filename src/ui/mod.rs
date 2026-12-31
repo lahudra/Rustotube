@@ -38,6 +38,77 @@ use windows_sys::{
     core::w,
 };
 
+fn readable_url(raw: &str) -> String {
+    // Only decode readable non-ASCII letters in paths and YouTube searches. Never unescape
+    // scheme, host, reserved ASCII, control or bidi formatting characters.
+
+    if let Ok(u) = url::Url::parse(raw)
+        && matches!(u.scheme(), "http" | "https")
+    {
+        let mut out = String::from(&u[..url::Position::BeforePath]);
+
+        out.push_str(&readable_letters(u.path()));
+        if matches!(
+            u.domain(),
+            Some("www.youtube.com" | "youtube.com" | "m.youtube.com")
+        ) && u.path() == "/results"
+            && let Some(query) = u.query()
+        {
+            out.push('?');
+            for (i, pair) in query.split('&').enumerate() {
+                if i != 0 {
+                    out.push('&');
+                }
+                if let Some(value) = pair.strip_prefix("search_query=") {
+                    out.push_str("search_query=");
+                    out.push_str(&readable_letters(value));
+                } else {
+                    out.push_str(pair);
+                }
+            }
+            out.push_str(&u[url::Position::AfterQuery..]);
+        } else {
+            out.push_str(&u[url::Position::AfterPath..]);
+        }
+        return out;
+    }
+    raw.into()
+}
+fn readable_letters(mut bytes: &str) -> String {
+    let Ok(path) = percent_encoding::percent_decode_str(bytes).decode_utf8() else {
+        return bytes.to_owned();
+    };
+    let mut out = String::with_capacity(bytes.len());
+    for c in path.chars() {
+        let n = if bytes
+            .as_bytes()
+            .get(0..3)
+            .is_some_and(|s| s[0] == 37 && s[1].is_ascii_hexdigit() && s[2].is_ascii_hexdigit())
+        {
+            3 * c.len_utf8()
+        } else {
+            c.len_utf8()
+        };
+        if !c.is_ascii() && c.is_alphanumeric() {
+            out.push(c)
+        } else {
+            out.push_str(&bytes[..n])
+        }
+        bytes = &bytes[n..];
+    }
+    out
+}
+#[test]
+fn youtube_display_preserves_url_syntax() {
+    let raw = "https://www.youtube.com/results?a=%D0%90&search_query=%D0%98%D0%B3%D1%80%D1%8B%26%2F%E2%80%AE#test";
+    assert_eq!(
+        readable_url(raw),
+        "https://www.youtube.com/results?a=%D0%90&search_query=Игры%26%2F%E2%80%AE#test"
+    );
+    let other = raw.replace("www.youtube.com", "youtube.com.test");
+    assert_eq!(readable_url(&other), other);
+    assert_eq!(readable_letters("%FF"), "%FF");
+}
 struct Visit {
     url: String,
     scroll: i32,
@@ -235,34 +306,7 @@ impl Browser {
         }
     }
     fn display_address(&self) -> String {
-        // Only decode readable non-ASCII letters in the path. Never unescape
-        // scheme, host, reserved ASCII, control or bidi formatting characters.
-        let raw = self.url();
-        if let Ok(u) = url::Url::parse(raw)
-            && matches!(u.scheme(), "http" | "https")
-            && let Ok(path) = percent_encoding::percent_decode_str(u.path()).decode_utf8()
-        {
-            let mut out = String::from(&u[..url::Position::BeforePath]);
-            let mut bytes = u.path();
-            for c in path.chars() {
-                let n = if bytes.as_bytes().get(0..3).is_some_and(|s| {
-                    s[0] == 37 && s[1].is_ascii_hexdigit() && s[2].is_ascii_hexdigit()
-                }) {
-                    3 * c.len_utf8()
-                } else {
-                    c.len_utf8()
-                };
-                if !c.is_ascii() && c.is_alphanumeric() {
-                    out.push(c)
-                } else {
-                    out.push_str(&bytes[..n])
-                }
-                bytes = &bytes[n..];
-            }
-            out.push_str(&u[url::Position::AfterPath..]);
-            return out;
-        }
-        raw.into()
+        readable_url(self.url())
     }
     fn sync_address(&self) {
         cue(
@@ -1206,6 +1250,9 @@ impl Browser {
                     wide(s).as_ptr(),
                 );
             };
+            if self.challenge.is_none() && self.url().starts_with("https://") {
+                add(17, "Открыть с профилем сайта");
+            }
             add(16, "Добавить на стартовую страницу…\tCtrl+D");
             add(8, "Новая вкладка\tCtrl+T");
             add(9, "Закрыть вкладку\tCtrl+W");
@@ -1247,7 +1294,7 @@ impl Browser {
                 add(
                     15,
                     if self.challenge.is_some() {
-                        "Завершить сеанс"
+                        "Закрыть панель"
                     } else {
                         "Открыть проверку внутри вкладки"
                     },
@@ -1275,6 +1322,7 @@ impl Browser {
             }
             self.photo_ready();
             match id {
+                17 => self.open_profile(),
                 16 => self.pin_current(),
                 14 => {
                     self.auto_challenge = !self.auto_challenge;
@@ -1349,6 +1397,12 @@ impl Browser {
         self.page.as_ref().is_some_and(|d| d.video_search.is_some())
     }
     fn position_search(&self) {
+        if self.screen.full {
+            unsafe {
+                ShowWindow(self.search, SW_HIDE);
+            }
+            return;
+        }
         if self.challenge.is_some() {
             return;
         }
@@ -1467,7 +1521,7 @@ impl Browser {
                 return;
             }
             c.clip(rect(0, s.bar(), s.w, s.view()));
-            if self.embedded() && s.full {
+            if self.challenge.is_some() && s.full {
                 c.fill(dirty, 0x0f0f0f);
                 return;
             }
@@ -1504,7 +1558,7 @@ impl Browser {
                         INK
                     },
                 );
-                c.text(close, "Завершить", p(14), MEDIUM, WHITE);
+                c.text(close, "Закрыть", p(14), MEDIUM, WHITE);
                 return;
             }
             let mut content = |c: &mut Canvas| {

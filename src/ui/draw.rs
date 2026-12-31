@@ -44,23 +44,15 @@ fn system_face(display: bool) -> *const u16 {
     }
     let slot = if display { &DISPLAY } else { &TEXT };
     slot.get_or_init(|| {
-        let families = if display {
-            [
-                "SF Pro Display",
-                "SF Pro",
-                "SF Pro Text",
-                "Inter",
-                "Segoe UI Variable Display",
-            ]
-        } else {
-            [
-                "SF Pro Text",
-                "SF Pro",
-                "SF Pro Display",
-                "Inter",
-                "Segoe UI Variable Text",
-            ]
-        };
+        let families = [
+            if display {
+                "Segoe UI Variable Display"
+            } else {
+                "Segoe UI Variable Text"
+            },
+            "Segoe UI Variable",
+            "Segoe UI",
+        ];
         unsafe {
             let dc = GetDC(null_mut());
             let family = families.into_iter().find(|name| {

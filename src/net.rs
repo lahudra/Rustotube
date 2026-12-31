@@ -378,7 +378,7 @@ fn session(timeout: i32) -> Result<Handle> {
     // All handles are synchronous and thread-local; all buffers live through the calls.
     let session = unsafe {
         Handle::new(WinHttpOpen(
-            w!("Rustotube/0.12"),
+            w!("Rustotube/0.13"),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             null(),
             null(),

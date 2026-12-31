@@ -173,7 +173,7 @@ fn plan<'a>(
             .iter()
             .any(|s| s.contains("https://api.whichbrowser.net/rel/detect.js?"))
         && let Some(code) = load(
-            Url::parse("https://api.whichbrowser.net/rel/detect.js?ua=Rustotube%2F0.12").ok()?,
+            Url::parse("https://api.whichbrowser.net/rel/detect.js?ua=Rustotube%2F0.13").ok()?,
             left.min(65536),
         )
         && code.len() <= left

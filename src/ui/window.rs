@@ -264,6 +264,7 @@ impl Browser {
                 }
             }
             WM_LBUTTONDOWN => {
+                self.restore_pointer();
                 self.motion.cancel();
                 let mut a = self.hit(x, y);
                 if matches!(
@@ -393,7 +394,25 @@ impl Browser {
                 self.travel(if wp >> 16 == 1 { -1 } else { 1 });
                 return Some(1);
             }
+            WM_ACTIVATE if self.screen.full => {
+                let active = wp & 0xffff != 0;
+                self.fullscreen_layer(active);
+                self.reveal_controls();
+                return None;
+            }
+            WM_SETCURSOR if self.pointer_hidden() => {
+                unsafe {
+                    SetCursor(null_mut());
+                }
+                return Some(1);
+            }
             WM_MOUSEMOVE => {
+                if self.screen.full && !self.moved() {
+                    return Some(0);
+                }
+                if self.screen.full {
+                    self.restore_pointer();
+                }
                 if self.current_media() && inside(self.media_bounds(), x, y) {
                     self.reveal_controls();
                 }

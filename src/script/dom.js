@@ -215,7 +215,7 @@
     innerHeight: 768,
     devicePixelRatio: 1,
     navigator: {
-      userAgent: 'Rustotube/0.11',
+      userAgent: 'Rustotube/0.13',
       language: 'ru-RU',
       languages: ['ru-RU', 'ru'],
       platform: 'Win32',

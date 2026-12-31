@@ -1,4 +1,4 @@
-//! The temporary view owns an entire isolated page. No script injection,
+//! The panel owns an entire isolated page. No script injection,
 //! host messages, cookie bridge, token handling or access from the MCP server.
 use super::*;
 use std::{
@@ -37,7 +37,7 @@ fn permitted(origin: &url::Origin, uri: &str) -> bool {
     allowed(uri).is_some_and(|url| url.origin() == *origin)
 }
 
-// Each activation gets a distinct directory as well as InPrivate. The runtime
+// Each verification or guest iframe gets a distinct directory as well as InPrivate. The runtime
 // can keep handles open for a short time after Controller.Close().
 struct Profile(Option<tempfile::TempDir>);
 impl Drop for Profile {
@@ -100,6 +100,7 @@ pub(super) enum Purpose {
     Embed,
     YouTube,
     Mail,
+    Site,
 }
 const EMBED_HOST: &str = "player.rustotube.example";
 const EMBED_PAGE: &str = "https://player.rustotube.example/watch.html";
@@ -114,6 +115,14 @@ fn player_html(watch: &Url) -> Option<String> {
     crate::engine::youtube::valid(&id).then(||format!(r#"<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; frame-src https://www.youtube-nocookie.com; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><style>html,body,iframe{{margin:0;width:100%;height:100%;display:block;border:0;background:black}}</style></head><body><iframe title="YouTube" allow="encrypted-media; fullscreen" referrerpolicy="strict-origin-when-cross-origin" src="https://www.youtube-nocookie.com/embed/{id}?playsinline=1" allowfullscreen></iframe></body></html>"#))
 }
 impl Purpose {
+    // Only explicit account actions can access a durable user data folder.
+    fn profile(self) -> Option<&'static str> {
+        match self {
+            Self::YouTube | Self::Mail => Some("Google"),
+            Self::Site => Some("Sites"),
+            Self::Check | Self::Embed => None,
+        }
+    }
     fn permits(self, origin: &url::Origin, uri: &str) -> bool {
         if self == Self::Embed {
             return uri == EMBED_PAGE;
@@ -126,7 +135,7 @@ impl Purpose {
         };
         let host = url.domain().unwrap_or_default();
         match self {
-            Self::Check | Self::Embed => false,
+            Self::Check | Self::Site | Self::Embed => false,
             Self::YouTube => matches!(
                 host,
                 "accounts.google.com"
@@ -173,18 +182,30 @@ impl Drop for View {
 impl View {
     fn create(hwnd: HWND, s: Screen, url: Url, purpose: Purpose) -> WinResult<Rc<Self>> {
         init()?;
-        let dir = tempfile::Builder::new()
-            .prefix("rustotube-check-")
-            .tempdir()
-            .map_err(|_| E_FAIL)?;
-        if purpose == Purpose::Embed {
-            let content = dir.path().join("local-player");
-            std::fs::create_dir(&content).map_err(|_| E_FAIL)?;
-            std::fs::write(content.join("watch.html"), player_html(&url).ok_or(E_FAIL)?)
+        let (folder, temporary) = if let Some(name) = purpose.profile() {
+            let base = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(E_FAIL)?);
+            if !base.is_absolute() {
+                return Err(E_FAIL.into());
+            }
+            let root = base.join("Rustotube").join("Profiles").join(name);
+            std::fs::create_dir_all(&root).map_err(|_| E_FAIL)?;
+            (root, None)
+        } else {
+            let dir = tempfile::Builder::new()
+                .prefix("rustotube-check-")
+                .tempdir()
                 .map_err(|_| E_FAIL)?;
-        }
-        let path = windows::core::HSTRING::from(dir.path().as_os_str());
-        let profile = Rc::new(Profile(Some(dir)));
+            if purpose == Purpose::Embed {
+                let content = dir.path().join("local-player");
+                std::fs::create_dir(&content).map_err(|_| E_FAIL)?;
+                std::fs::write(content.join("watch.html"), player_html(&url).ok_or(E_FAIL)?)
+                    .map_err(|_| E_FAIL)?;
+            }
+
+            (dir.path().to_owned(), Some(dir))
+        };
+        let path = windows::core::HSTRING::from(folder.as_os_str());
+        let profile = Rc::new(Profile(temporary));
         let view = Rc::new(Self {
             hwnd,
             original: url.clone(),
@@ -223,8 +244,8 @@ impl View {
             }));
         unsafe {
             let opts = CoreWebView2EnvironmentOptions::default();
-            opts.set_exclusive_user_data_folder_access(true);
-            opts.set_additional_browser_arguments("--disable-gpu --disable-extensions --disable-features=SpareRendererForSitePerProcess,BackForwardCache --disable-gpu-shader-disk-cache --disk-cache-size=1048576 --js-flags=--optimize_for_size".into());
+            opts.set_exclusive_user_data_folder_access(purpose.profile().is_none());
+            opts.set_additional_browser_arguments("--disable-gpu --disable-extensions --disable-features=SpareRendererForSitePerProcess,BackForwardCache --disable-gpu-shader-disk-cache --disk-cache-size=1048576 --media-cache-size=1048576 --js-flags=--optimize_for_size".into());
             let env_options: ICoreWebView2EnvironmentOptions = opts.into();
             CreateCoreWebView2EnvironmentWithOptions(
                 PCWSTR::null(),
@@ -266,7 +287,7 @@ impl View {
         ));
         unsafe {
             let opts = env.CreateCoreWebView2ControllerOptions()?;
-            opts.SetIsInPrivateModeEnabled(true)?;
+            opts.SetIsInPrivateModeEnabled(self.purpose.profile().is_none())?;
             env.CreateCoreWebView2ControllerWithOptions(Window(self.hwnd), &opts, &handler)
         }
     }
@@ -315,6 +336,9 @@ impl View {
                             && let Some(next) = allowed(&uri)
                         {
                             v.current.replace(next.origin().ascii_serialization());
+                            if !v.can_fullscreen() {
+                                v.fullscreen.set(Some(false));
+                            }
                         }
                         InvalidateRect(v.hwnd, null(), 0);
                     }
@@ -409,20 +433,7 @@ impl View {
             )?;
             // Escape belongs to the page (e.g. dismiss a challenge dialog),
             // never silently destroy a completed verification or draft.
-            let initial = if self.purpose == Purpose::Embed {
-                let folder = self
-                    .profile
-                    .0
-                    .as_ref()
-                    .ok_or(E_FAIL)?
-                    .path()
-                    .join("local-player");
-                web.cast::<ICoreWebView2_3>()?
-                    .SetVirtualHostNameToFolderMapping(
-                        &windows::core::HSTRING::from(EMBED_HOST),
-                        &windows::core::HSTRING::from(folder.as_os_str()),
-                        COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY,
-                    )?;
+            if matches!(self.purpose, Purpose::Embed | Purpose::YouTube) {
                 let weak = Rc::downgrade(self);
                 web.add_ContainsFullScreenElementChanged(
                     &ContainsFullScreenElementChangedEventHandler::create(Box::new(
@@ -430,7 +441,9 @@ impl View {
                             if let (Some(web), Some(view)) = (web, weak.upgrade()) {
                                 let mut on = windows::core::BOOL::default();
                                 web.ContainsFullScreenElement(&mut on)?;
-                                view.fullscreen.set(Some(on.as_bool()));
+                                if !on.as_bool() || view.can_fullscreen() {
+                                    view.fullscreen.set(Some(on.as_bool()));
+                                }
                             }
                             Ok(())
                         },
@@ -447,6 +460,7 @@ impl View {
                             args.KeyEventKind(&mut kind)?;
                             if kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
                                 && matches!(key, 122 | 27)
+                                && view.can_fullscreen()
                             {
                                 PostMessageW(view.hwnd, WM_KEYDOWN, key as usize, 0);
                                 if key == 122 {
@@ -458,6 +472,21 @@ impl View {
                     })),
                     &mut token,
                 )?;
+            }
+            let initial = if self.purpose == Purpose::Embed {
+                let folder = self
+                    .profile
+                    .0
+                    .as_ref()
+                    .ok_or(E_FAIL)?
+                    .path()
+                    .join("local-player");
+                web.cast::<ICoreWebView2_3>()?
+                    .SetVirtualHostNameToFolderMapping(
+                        &windows::core::HSTRING::from(EMBED_HOST),
+                        &windows::core::HSTRING::from(folder.as_os_str()),
+                        COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY,
+                    )?;
                 EMBED_PAGE
             } else {
                 url.as_str()
@@ -466,8 +495,20 @@ impl View {
             c.SetIsVisible(true)
         }
     }
+    fn can_fullscreen(&self) -> bool {
+        self.purpose == Purpose::Embed
+            || (self.purpose == Purpose::YouTube
+                && self.current.borrow().as_str() == "https://www.youtube.com")
+    }
     pub fn resize(&self, s: Screen, frame: RECT) {
-        self.bounds.set(if self.purpose == Purpose::Embed {
+        self.bounds.set(if s.full {
+            Bounds {
+                left: 0,
+                top: 0,
+                right: s.w,
+                bottom: s.h,
+            }
+        } else if self.purpose == Purpose::Embed {
             Bounds {
                 left: frame.left,
                 top: frame.top,
@@ -550,9 +591,9 @@ impl View {
             return "Переход на другой домен заблокирован".into();
         }
         match self.purpose {
-            Purpose::Embed => "Официальный плеер YouTube · приватная панель",
+            Purpose::Embed => "Официальный плеер YouTube",
             Purpose::Check => "После галочки нажмите Submit или «Продолжить» на самой странице.",
-            _ => "Приватный сеанс · данные не сохранятся после выхода",
+            _ => "Профиль на этом устройстве",
         }
         .into()
     }
@@ -667,6 +708,9 @@ pub(super) fn launch_button(s: Screen) -> RECT {
     )
 }
 impl Browser {
+    pub(super) fn web_video(&self) -> bool {
+        self.challenge.as_ref().is_some_and(|v| v.can_fullscreen())
+    }
     pub(super) fn embedded(&self) -> bool {
         self.challenge
             .as_ref()
@@ -697,19 +741,7 @@ impl Browser {
         else {
             return;
         };
-        if unsafe {
-            MessageBoxW(
-                self.hwnd,
-                w!(
-                    "Открыть официальный плеер YouTube в приватной панели WebView2? Настройки и фильтры Rustotube здесь не применяются. При нехватке памяти панель закроется."
-                ),
-                w!("Rustotube · YouTube"),
-                MB_OKCANCEL | MB_ICONINFORMATION,
-            )
-        } == IDOK
-        {
-            self.start_view(u, Purpose::Embed);
-        }
+        self.start_view(u, Purpose::Embed);
     }
     pub(super) fn account(&mut self, mail: bool) {
         let (uri, purpose) = if mail {
@@ -720,34 +752,37 @@ impl Browser {
                 Purpose::YouTube,
             )
         };
-        if self.player.is_some() {
-            unsafe {
-                MessageBoxW(
-                    self.hwnd,
-                    w!("Сначала остановите плеер."),
-                    w!("Rustotube"),
-                    MB_OK,
-                );
-            }
+        self.start_view(allowed(uri).unwrap(), purpose);
+    }
+    pub(super) fn youtube_feed(&mut self, id: usize) {
+        let path = match id {
+            4 => "playlists",
+            20 => "history",
+            21 => "subscriptions",
+            _ => return,
+        };
+        let uri = format!("https://www.youtube.com/feed/{path}");
+        self.start_view(allowed(&uri).unwrap(), Purpose::YouTube);
+    }
+    pub(super) fn open_profile(&mut self) {
+        let Some(url) = allowed(self.url()) else {
             return;
-        }
-        if unsafe {
-            MessageBoxW(
-                self.hwnd,
-                w!(
-                    "Открыть официальный сайт в приватной панели WebView2? Вход действует только в этой панели. Google может не поддерживать вход во встроенном браузере."
-                ),
-                w!("Rustotube · Google"),
-                MB_OKCANCEL | MB_ICONINFORMATION,
-            )
-        } == IDOK
-        {
-            self.start_view(allowed(uri).unwrap(), purpose)
-        }
+        };
+        let purpose = match url.domain() {
+            Some("www.youtube.com" | "accounts.google.com" | "myaccount.google.com") => {
+                Purpose::YouTube
+            }
+            Some("mail.google.com") => Purpose::Mail,
+            _ => Purpose::Site,
+        };
+        self.start_view(url, purpose);
     }
     fn start_view(&mut self, url: Url, purpose: Purpose) {
+        if self.challenge.is_some() {
+            return;
+        }
         if self.player.is_some() {
-            self.notice = Some("Сначала остановите плеер, чтобы открыть проверку.");
+            self.notice = Some("Сначала остановите плеер, чтобы открыть панель.");
             self.redraw();
             return;
         }
@@ -795,6 +830,7 @@ impl Browser {
         }
     }
     pub(super) fn check_challenge(&mut self) {
+        self.fullscreen_pointer();
         let Some(v) = self.challenge.as_ref() else {
             return;
         };
@@ -812,7 +848,7 @@ impl Browser {
             set_text(self.address, &v.origin())
         }
         let is_check = v.purpose == Purpose::Check;
-        let reason = if v.purpose != Purpose::Embed && v.touched.get().elapsed().as_secs() >= IDLE {
+        let reason = if is_check && v.touched.get().elapsed().as_secs() >= IDLE {
             Some("Приватная панель закрыта после пяти минут бездействия.")
         } else if v
             .usage
@@ -886,4 +922,16 @@ fn separate_account_scopes() {
     ] {
         assert!(!Purpose::YouTube.permits(&origin, bad));
     }
+}
+
+#[test]
+fn persistent_profiles_are_explicit() {
+    assert_eq!(Purpose::Check.profile(), None);
+    assert_eq!(Purpose::Embed.profile(), None);
+    assert_eq!(Purpose::Mail.profile(), Some("Google"));
+    assert_eq!(Purpose::YouTube.profile(), Purpose::Mail.profile());
+    assert_ne!(Purpose::Site.profile(), Purpose::Mail.profile());
+    let origin = allowed("https://example.org").unwrap().origin();
+    assert!(!Purpose::Site.permits(&origin, "https://accounts.google.com/"));
+    assert!(Purpose::Site.permits(&origin, "https://example.org/user"));
 }

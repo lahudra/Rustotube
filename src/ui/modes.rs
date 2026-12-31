@@ -6,6 +6,8 @@ pub(super) struct Modes {
     pub mini: bool,
     saved: Option<(WINDOWPLACEMENT, i32)>,
     last: Option<Instant>,
+    pointer: Option<(i32, i32)>,
+    hidden: bool,
 }
 impl Browser {
     pub(super) fn toggle_full(&mut self) {
@@ -15,7 +17,7 @@ impl Browser {
         if self.modes.mini {
             self.restore_video();
         }
-        if !self.current_media() && !self.embedded() {
+        if !self.current_media() && !self.web_video() {
             return;
         }
         unsafe {
@@ -40,6 +42,7 @@ impl Browser {
             self.screen.full = true;
             self.screen.clean = false;
             self.modes.last = Some(Instant::now());
+            self.modes.pointer = cursor_position();
             let r = info.rcMonitor;
             ShowWindow(self.address, SW_HIDE);
             ShowWindow(self.search, SW_HIDE);
@@ -51,7 +54,7 @@ impl Browser {
             );
             SetWindowPos(
                 self.hwnd,
-                HWND_TOP,
+                HWND_TOPMOST,
                 r.left,
                 r.top,
                 r.right - r.left,
@@ -65,9 +68,11 @@ impl Browser {
         let Some((wp, style)) = self.modes.saved.take() else {
             return;
         };
+        self.restore_pointer();
         self.screen.full = false;
         self.screen.clean = false;
         unsafe {
+            self.fullscreen_layer(false);
             SetWindowLongW(self.hwnd, GWL_STYLE, style);
             SetWindowPlacement(self.hwnd, &wp);
             SetWindowPos(
@@ -83,8 +88,64 @@ impl Browser {
         }
         self.resize();
     }
+    pub(super) fn fullscreen_layer(&self, active: bool) {
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                if active { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+    pub(super) fn restore_pointer(&mut self) {
+        if std::mem::take(&mut self.modes.hidden) {
+            unsafe {
+                SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
+            }
+        }
+    }
+    pub(super) fn pointer_hidden(&self) -> bool {
+        self.screen.full && self.modes.hidden
+    }
+    pub(super) fn moved(&mut self) -> bool {
+        // Window changes generate synthetic WM_MOUSEMOVE at the same coordinates.
+        let pos = cursor_position();
+        pos.is_some() && std::mem::replace(&mut self.modes.pointer, pos) != pos
+    }
+    // Only hide over our own surface; an unrelated window or another monitor must keep its cursor.
+    pub(super) fn fullscreen_pointer(&mut self) {
+        if !self.screen.full {
+            return;
+        }
+        if self.moved() {
+            self.reveal_controls();
+        }
+        let hide = if self.web_video() {
+            self.modes
+                .last
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(2))
+        } else {
+            self.screen.clean
+        };
+        if hide
+            && !self.modes.hidden
+            && let Some((x, y)) = self.modes.pointer
+        {
+            unsafe {
+                if GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) == self.hwnd {
+                    SetCursor(null_mut());
+                    self.modes.hidden = true;
+                }
+            }
+        }
+    }
     pub(super) fn reveal_controls(&mut self) {
-        if !self.current_media() {
+        self.restore_pointer();
+        if !self.current_media() && !self.web_video() {
             return;
         }
         self.modes.last = Some(Instant::now());
@@ -111,6 +172,7 @@ impl Browser {
             self.position_video();
             self.redraw();
         }
+        self.fullscreen_pointer();
     }
     pub(super) fn minimize_video(&mut self) {
         if !self.current_media() || !self.player.as_ref().is_some_and(|p| p.video) {
@@ -136,6 +198,10 @@ impl Browser {
         self.modes.mini = false;
         self.visit(url);
     }
+}
+fn cursor_position() -> Option<(i32, i32)> {
+    let mut p = POINT::default();
+    (unsafe { GetCursorPos(&mut p) } != 0).then_some((p.x, p.y))
 }
 pub(super) fn mini(s: Screen) -> RECT {
     let w = (s.w / 3)

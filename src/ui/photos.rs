@@ -318,7 +318,7 @@ impl Photos {
                     &card.byline,
                     p(14),
                     0,
-                    0xaaaaaa,
+                    0xb7b7b7,
                 );
                 return;
             }
@@ -333,7 +333,7 @@ impl Photos {
                 &card.byline,
                 p(14),
                 0,
-                0xaaaaaa,
+                0xb7b7b7,
             );
         }
     }

@@ -1,6 +1,6 @@
 use super::*;
 use crate::engine::{BOLD, youtube::TOPICS};
-const GREY: u32 = 0xaaaaaa;
+const GREY: u32 = 0xb7b7b7;
 const PANEL: u32 = 0x222222;
 pub(super) fn field(s: Screen, y: i32, h: i32) -> RECT {
     let w = s.px(658).min(s.w - s.px(388)).max(s.px(130));
@@ -79,8 +79,8 @@ pub(super) fn search(c: &mut Canvas, r: RECT, s: Screen, edit: HWND, active: boo
         0x52adff,
     );
     c.left(
-        rect(btn.left + p(41), btn.top, p(59), p(38)),
-        "Войти",
+        rect(btn.left + p(41), btn.top, p(72), p(38)),
+        "Аккаунт",
         p(15),
         MEDIUM,
         0x52adff,
@@ -88,9 +88,9 @@ pub(super) fn search(c: &mut Canvas, r: RECT, s: Screen, edit: HWND, active: boo
 }
 pub(super) fn signin(s: Screen, h: i32) -> RECT {
     rect(
-        s.w - s.px(126),
+        s.w - s.px(142),
         s.bar() + (h - s.px(38)) / 2,
-        s.px(104),
+        s.px(120),
         s.px(38),
     )
 }
@@ -198,7 +198,8 @@ impl Rail {
         row(1, "\u{e8b2}", "Shorts");
         row(2, "\u{e77b}", "Вы");
         if self.closed & 1 == 0 {
-            row(3, "\u{e81c}", "История");
+            row(20, "\u{e81c}", "История YouTube");
+            row(3, "\u{e823}", "Недавние здесь");
             row(4, "\u{e8fd}", "Плейлисты");
             row(5, "\u{e823}", "Смотреть позже");
             if page.pictures.first().is_some_and(|p| p.card.is_none()) {
@@ -215,14 +216,15 @@ impl Rail {
         }
         row(7, "\u{e714}", "Подписки");
         if self.closed & 2 == 0 {
+            row(21, "\u{e714}", "Мои подписки");
             if let Some(ch) = &page.channel {
                 row(
                     8,
                     "\u{e8fa}",
                     if self.subscriptions.contains(ch) {
-                        "Отписаться"
+                        "Убрать отсюда"
                     } else {
-                        "Подписаться"
+                        "Добавить здесь"
                     },
                 );
             }
@@ -390,7 +392,7 @@ impl Browser {
                     ),
                     t,
                     px(15),
-                    if active || group != 0 { MEDIUM } else { 0 },
+                    if active { MEDIUM } else { 0 },
                     WHITE,
                 );
             });
@@ -463,7 +465,10 @@ impl Browser {
                 self.photo_ready();
                 return;
             }
-            4 => "/feed/playlists",
+            4 | 20 | 21 => {
+                self.youtube_feed(id);
+                return;
+            }
             6 | 8 => {
                 let (list, v) = if id == 6 {
                     (&mut self.rail.saved, (doc.title.clone(), url))

@@ -2,7 +2,9 @@
 
 A small, experimental **Windows 11 x64 browser written in Rust**. It has its own HTML parser, CSS engine, layout code and Win32 renderer. The same executable also works as a local, text-first browser for AI agents through the Model Context Protocol (MCP).
 
-**Version 0.12.0** · Russian desktop interface · English developer documentation
+**Version 0.13.0** · Russian desktop interface · English developer documentation
+
+[Download Rustotube.exe for Windows x64](https://github.com/lahudra/Rustotube/releases/latest/download/Rustotube.exe) · [Standalone HTML/CSS engine](https://github.com/lahudra/Rustotube-core)
 
 ![Rustotube start page with a search box and one Add shortcut control](assets/home.png)
 
@@ -10,7 +12,7 @@ A small, experimental **Windows 11 x64 browser written in Rust**. It has its own
 
 The main browsing path does not embed Chromium, Servo, Gecko or WebView2. Rustotube fetches documents with WinHTTP, lays them out in Rust and paints visible fragments with GDI. Scripts run in separate QuickJS-NG processes. The native player uses Windows Media Foundation.
 
-There is one important exception: **an optional, temporary WebView2 panel** for recognized verification pages, explicit Google sign-in or Gmail, and a user-confirmed fallback to the official YouTube iframe. It is not loaded at startup or used for normal search results. It has its own data directory and does not transfer login cookies or CAPTCHA tokens to Rustotube or MCP.
+**WebView2 panels** handle recognized verification pages, explicit account and site-profile actions, and the official YouTube iframe fallback. WebView2 is not loaded at startup or for regular search results. Neither the native engine nor MCP imports WebView2 cookies or CAPTCHA tokens.
 
 This is a research browser, not a drop-in replacement for a production browser. Use it for reading, experiments and public media. Do not rely on it for banking, private credentials or high-assurance browsing.
 
@@ -36,7 +38,7 @@ The window starts maximized. Type a URL, a DuckDuckGo query, `yt` or `yt rust pr
 |---|---|
 | Add the current page to the start page | `Ctrl+D` |
 | Add a shortcut from home / remove one | **Добавить** / right-click a shortcut |
-| Open Gmail in a private panel | **Почта** at the top right of the start page |
+| Open Gmail with the Google profile | **Почта** at the top right of the start page |
 | New tab / next tab / close tab | `Ctrl+T` / `Ctrl+Tab` / `Ctrl+W` |
 | Address / find in page / reload | `Ctrl+L` / `Ctrl+F` / `F5` |
 | Back / forward / home | `Alt+Left` / `Alt+Right` / `Alt+Home` |
@@ -53,13 +55,20 @@ There are no default pins. The five optional shortcuts are stored as **plain URL
 
 - The native YouTube view reads public HTML and metadata. It shows search, topics, available thumbnails, a guest library, a watch page and related videos. It does not invent a personalized feed when YouTube supplies none. Guest history, subscriptions and saved videos are local to the window.
 - Selecting a result requests playback in the page, not in an external application. The native player uses bounded range reads, one decoder at a time, transparent controls, an in-window mini-player, 0.25–2× playback speed and SRT/VTT captions. Auto quality favors 720p or below. Explicit choices depend on available tracks and codecs, up to 2160p. No DRM or signature deciphering is implemented.
-- If the media server rejects a direct stream, the watch page stays open. Click **Открыть на YouTube**, confirm the temporary panel, then press Play. The official privacy-enhanced iframe occupies the poster area; YouTube controls the stream, quality, captions and ads. Close the panel to return. Embedding may be restricted by the publisher, region or account requirements. Native mini-player and filter settings do not control this iframe.
-- **Войти** opens Google's official sign-in flow after confirmation. It does not sign the native guest view in. Google may refuse embedded sign-in. Opening the sign-in form was tested; entering credentials and registering an account were not.
+- If the media server rejects a direct stream, the watch page stays open. Click **Открыть на YouTube**, then press Play. The official privacy-enhanced iframe occupies the poster area; YouTube controls the stream, quality, captions and ads. Close the panel to return. Embedding may be restricted by the publisher, region or account requirements. Native mini-player and filter settings do not control this iframe.
+- **Аккаунт** opens the official Google sign-in flow. **История YouTube**, **Плейлисты** and **Мои подписки** open the official account pages in the same Google profile. These are live pages, not copies in the guest sidebar. Google can reject embedded sign-in. The native player does not write to Google watch history.
+- In full screen, the native controls and cursor disappear after two seconds of idle playback. Move the mouse to reveal them or press Esc to restore the window. YouTube controls the overlay inside its own iframe. The desktop UI prefers Segoe UI Variable with ClearType and shows readable Cyrillic in YouTube search URLs without changing the request.
 - Other sites can expose direct audio/video URLs, HTML media elements or supported script-created media links. A full SoundCloud client, arbitrary MSE players and protected streaming services are not implemented.
+
+## Profiles and sign-out
+
+**Account panels remember site-issued persistent cookies on this Windows account.** Google, YouTube account pages and Gmail share the Google profile. On another HTTPS site, use **… → Открыть с профилем сайта** to reopen it in the separate Sites profile. Its top-level navigation stays on that origin, so some third-party sign-in flows will not work. Ordinary native tabs, automated verification, the guest iframe and MCP do not use either persistent profile.
+
+WebView2 manages cookie encryption using Windows protection. Rustotube does not export cookies, save passwords, or turn session-only cookies into permanent ones. The runtime also stores site data and metadata; **the entire profile is not encrypted**. HTTP and media disk caches each request a 1 MiB limit, not a cap on all site data. Closing a panel is not signing out. Sign out on the site, or close Rustotube, wait for its WebView2 processes to exit and remove the appropriate folder under `%LOCALAPPDATA%\Rustotube\Profiles` (Google or Sites) to reset all its data. Protect the Windows account. Do not use persistent profiles on shared computers.
 
 ## Memory and performance
 
-Windows 11 x64, release build, **4,353,536 bytes**. The following are separate one-time samples from `tools/measure.ps1`, not promises about arbitrary sites. The script sums working sets and private commit across the browser and its live descendants, including WebView2 where present.
+Historical 0.12.0 samples on Windows 11 x64, release build, **4,353,536 bytes**. The following are separate one-time samples from `tools/measure.ps1`, not promises about arbitrary sites. The script sums working sets and private commit across the browser and its live descendants, including WebView2 where present.
 
 | Workload | Delay | Processes | Working set | Private commit |
 |---|---:|---:|---:|---:|
@@ -72,7 +81,7 @@ The local 4K test used a silent synthetic test pattern, not a YouTube stream. In
 
 **Budget design.** The idle target is at most 40 MiB and the video target is at most 350 MiB of resident memory. Windows working-set caps are requested and verified for the main process (40 MiB), up to three script workers (20 MiB each), and a single decoder (244 MiB). This totals 344 MiB in the native path. Worker jobs additionally cap private commit at 32 MiB per script process and 316 MiB for the media process. The native player stops at a sampled combined working set of 350 MiB. There is no periodic trimming loop.
 
-The temporary panel does not run alongside the native decoder. Rustotube requests low memory use, sets quotas on eligible WebView2 processes and checks working set and private commit every 500 ms. An over-budget sample closes the panel. Some child processes deny quota changes. Sampling cannot prevent all transient overshoots. Working sets can count shared pages more than once and exclude dedicated GPU memory. **There is no universal 350 MiB cap on all system allocations.**
+The WebView2 panel does not run alongside the native decoder. Rustotube requests low memory use, sets quotas on eligible WebView2 processes and checks working set and private commit every 500 ms. An over-budget sample closes the panel. Some child processes deny quota changes. Sampling cannot prevent all transient overshoots. Working sets can count shared pages more than once and exclude dedicated GPU memory. **There is no universal 350 MiB cap on all system allocations.**
 
 ### Reproduce the checks
 
@@ -89,7 +98,7 @@ ffmpeg -f lavfi -i testsrc2=size=3840x2160:rate=24 -t 14 -c:v libx264 -preset ul
 .\tools\measure.ps1 .\Rustotube.exe (Resolve-Path target\fixture12.mp4).Path 5900
 ```
 
-The 0.12 test run passed 103 tests plus the two isolated JavaScript worker checks. Historical 0.11 screenshots: [Acid3: 95/100](assets/a3-11.png) and [HTML5test: 321/588](assets/html-11.png). These are partial compatibility results, not fresh 0.12 scores. They do not certify rendering accuracy or API completeness.
+The 0.13 test run passed 105 tests plus the two isolated JavaScript worker checks. Historical 0.11 screenshots: [Acid3: 95/100](assets/a3-11.png) and [HTML5test: 321/588](assets/html-11.png). These are partial compatibility results, not fresh 0.13 scores. They do not certify rendering accuracy or API completeness.
 
 ## MCP: a separate browser for agents
 
@@ -136,7 +145,7 @@ A native cosmetic filter applies selected `##` hiding rules and `#@#` exceptions
 | [Transport](src/net.rs) | WinHTTP, system TLS validation, ordinary cookies and automatic authentication disabled on the native path. Document responses are limited to 4 MiB after decompression. |
 | [Workers](src/isolation.rs) | Private pipes, restricted worker jobs, watchdogs and process limits. Page scripts do not receive a general filesystem, shell, arbitrary network API or native object bridge. |
 
-**Verification.** Recognized Cloudflare, Turnstile, reCAPTCHA and hCaptcha pages can open inside a temporary InPrivate WebView2 panel. Use `--manual-checks` to require a click instead. Complete verification yourself. A green tick is not always a redirect: press the site's own Submit or Continue button if present. Same-origin navigation, refresh and history remain in the same live session. **Вернуться на сайт** requests the original URL in that session; it does not submit the form. **Завершить**, switching tabs or five minutes of inactivity ends the verification session. Cross-origin verification redirects are blocked. Some sites will not work.
+**Verification.** Recognized Cloudflare, Turnstile, reCAPTCHA and hCaptcha pages can open inside a temporary InPrivate WebView2 panel. Use `--manual-checks` to require a click instead. Complete verification yourself. A green tick is not always a redirect: press the site's own Submit or Continue button if present. Same-origin navigation, refresh and history remain in the same live session. **Вернуться на сайт** requests the original URL in that session; it does not submit the form. **Закрыть**, switching tabs or five minutes of inactivity ends the verification session. Cross-origin verification redirects are blocked. Some sites will not work.
 
 Verification, Google account panels and the official iframe have different navigation policies. Downloads, pop-ups, external protocols and host messaging are disabled. WebView2 manages its own cookies and network requests; the native filters do not apply inside it. Temporary profile cleanup is best effort. Websites still see network requests and your IP address.
 
