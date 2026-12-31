@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "rustotube": {
+      "command": "C:\\Rustotube\\Rustotube.exe",
+      "args": ["--mcp", "--allow=doc.rust-lang.org", "--allow=example.org"]
+    }
+  }
+}

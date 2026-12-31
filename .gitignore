@@ -1,0 +1,10 @@
+/target
+/Rustotube.exe
+
+/tools/ubo/node_modules/
+
+# Historical local QA screenshots are not part of the source distribution.
+/assets/*.png
+!/assets/home.png
+!/assets/a3-11.png
+!/assets/html-11.png

@@ -1,0 +1,697 @@
+use super::*;
+use crate::engine::BOLD;
+use crate::media::Player;
+pub const TICK: usize = 71;
+fn time(ms: u64) -> String {
+    let s = ms / 1000;
+    if s < 3600 {
+        format!("{}:{:02}", s / 60, s % 60)
+    } else {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    }
+}
+impl Browser {
+    pub fn current_media(&self) -> bool {
+        !self.modes.mini && self.player.as_ref().is_some_and(|p| p.tab == self.active)
+    }
+    pub fn end_media(&mut self) {
+        self.exit_full();
+        self.modes.mini = false;
+        self.screen.clean = false;
+        if !self.overlay.is_null() {
+            unsafe {
+                DestroyWindow(self.overlay);
+                self.overlay = null_mut();
+            }
+        }
+        unsafe {
+            KillTimer(self.hwnd, TICK);
+            ShowWindow(self.video, SW_HIDE);
+        }
+        if self.player.take().is_some() {
+            self.reset_surface()
+        }
+    }
+    // The previous EVR may have left a swap chain associated with its HWND.
+    fn reset_surface(&mut self) {
+        unsafe {
+            DestroyWindow(self.video);
+        }
+        self.video = Self::surface(self.hwnd);
+    }
+    pub fn start_media(&mut self, url: String, mime: &str) {
+        self.loading = false;
+        if let Some(p) = &self.player
+            && !self.modes.mini
+            && p.tab != self.active
+        {
+            // A replacement should not re-start the old player when returning to its tab.
+            self.titles[p.tab] = "Плеер остановлен".into();
+            self.tabs[p.tab].stopped = true;
+        }
+        self.end_media();
+        self.history[self.index].url = url.clone();
+        self.sync_address();
+        match Player::start(self.video, self.active, &url, mime, Default::default()) {
+            Ok(p) => {
+                self.player = Some(p);
+                self.overlay = window::overlay(self.hwnd);
+                self.reveal_controls();
+                self.position_video();
+                self.media_title();
+                unsafe {
+                    SetTimer(self.hwnd, TICK, 160, None);
+                }
+                self.redraw()
+            }
+            Err(e) => self.show_doc(
+                Document::message(
+                    "Плеер недоступен",
+                    &format!("Не удалось запустить процесс с ограничением памяти: {e}"),
+                ),
+                true,
+            ),
+        }
+    }
+    pub fn media_title(&mut self) {
+        if self.url().starts_with("https://www.youtube.com/watch?") {
+            set_text(
+                self.hwnd,
+                &format!("{} — Rustotube", self.titles[self.active]),
+            );
+            return;
+        }
+        let url = self.url().split(['?', '#']).next().unwrap_or_default();
+        let title =
+            percent_encoding::percent_decode_str(url.rsplit('/').next().unwrap_or("Медиаплеер"))
+                .decode_utf8_lossy();
+        let title: String = title
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(130)
+            .collect();
+        set_text(self.hwnd, &format!("{title} — Rustotube"));
+        self.titles[self.active] = title;
+    }
+    pub(super) fn media_bounds(&self) -> RECT {
+        let s = self.screen;
+        if !s.full
+            && self.poster()
+            && let Some(b) = self.layout.boxes.iter().find(|b| {
+                matches!(
+                    self.page.as_ref().unwrap().items[b.item as usize],
+                    crate::engine::Item::Image { id: 0, .. }
+                )
+            })
+        {
+            return rect(b.x, s.bar() + b.y, b.width, b.height);
+        }
+        rect(0, s.bar(), s.w, s.view())
+    }
+    pub(super) fn media_screen(&self, r: RECT) -> Screen {
+        Screen {
+            w: r.right - r.left,
+            h: r.bottom - r.top,
+            ..self.screen
+        }
+    }
+    pub(super) fn redraw_overlay(&self) {
+        if !self.overlay.is_null() {
+            unsafe {
+                InvalidateRect(self.overlay, null(), 0);
+            }
+        }
+    }
+    pub fn position_video(&self) {
+        let s = self.screen;
+        unsafe {
+            if !self.overlay.is_null()
+                && (!self.current_media()
+                    || !self.player.as_ref().is_some_and(|p| p.video)
+                    || self.screen.clean && !self.player.as_ref().is_some_and(|p| p.cc))
+            {
+                ShowWindow(self.overlay, SW_HIDE);
+            }
+            if self.modes.mini
+                && let Some(p) = &self.player
+            {
+                let r = modes::mini(s);
+                SetWindowPos(
+                    self.video,
+                    HWND_TOP,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    (r.bottom - r.top - s.px(36)).max(1),
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                p.send("update");
+            } else if let Some(p) = &self.player
+                && p.video
+                && p.tab == self.active
+            {
+                let r = self.media_bounds();
+                let h = panel(s, p).min(r.bottom - r.top);
+                let reserve = if self.overlay.is_null() { h } else { 0 };
+                MoveWindow(
+                    self.video,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    (r.bottom - r.top - reserve).max(1),
+                    1,
+                );
+                ShowWindow(self.video, SW_SHOWNOACTIVATE);
+                if !self.overlay.is_null() && h > 0 {
+                    SetWindowPos(
+                        self.overlay,
+                        HWND_TOP,
+                        r.left,
+                        r.bottom - h,
+                        r.right - r.left,
+                        h,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                    self.redraw_overlay();
+                }
+                p.send("update");
+            } else {
+                ShowWindow(self.video, SW_HIDE);
+            }
+        }
+    }
+    pub fn tick_media(&mut self) {
+        self.fade_controls();
+        let Some(p) = &mut self.player else { return };
+        let s = self.screen;
+        let ready = p.status.ready;
+        if let Err(e) = p.poll() {
+            if let Some(resume) = p.fallback.take() {
+                self.switch_stream(resume, None);
+                return;
+            }
+            let tab = if self.modes.mini { usize::MAX } else { p.tab };
+            self.end_media();
+            if tab == usize::MAX {
+                self.redraw();
+                return;
+            }
+            if tab == self.active && self.poster() {
+                if self.index > 0 && self.history[self.index - 1].url == self.url() {
+                    self.history.remove(self.index);
+                    self.index -= 1;
+                }
+                self.playback_error = Some(e);
+                self.redraw()
+            } else if tab == self.active {
+                self.show_doc(
+                    Document::message("Не удалось продолжить воспроизведение", &e),
+                    true,
+                )
+            } else {
+                self.titles[tab] = "Плеер остановлен".into();
+                self.tabs[tab].stopped = true;
+                self.redraw()
+            }
+            return;
+        }
+        if self.modes.mini {
+            self.dirty(modes::strip(s));
+        } else if p.tab == self.active {
+            if ready != p.status.ready {
+                self.position_video();
+                self.redraw()
+            } else if p.video && !self.overlay.is_null() {
+                if !s.clean || p.cc {
+                    self.redraw_overlay()
+                }
+            } else {
+                let size = panel(s, p);
+                self.dirty(rect(0, s.h - size, s.w, size))
+            }
+        }
+    }
+    pub fn seek(&self, x: i32) {
+        if let Some(p) = &self.player {
+            let bounds = self.media_bounds();
+            let mut r = self.media_screen(bounds).area(Action::Seek);
+            r.left += bounds.left;
+            r.right += bounds.left;
+            let w = (r.right - r.left).max(1);
+            let pos = p.status.duration * (x - r.left).clamp(0, w) as u64 / w as u64;
+            p.send(&format!("seek {pos}"));
+        }
+    }
+    pub fn skip(&self, delta: i64) {
+        if let Some(p) = &self.player {
+            let t = p
+                .status
+                .pos
+                .saturating_add_signed(delta)
+                .min(p.status.duration);
+            p.send(&format!("seek {t}"));
+        }
+    }
+}
+pub fn draw(c: &mut Canvas, s: Screen, player: &Player, title: &str, hover: Action, dirty: RECT) {
+    use Action::*;
+    let p = |n| s.px(n);
+    let w = s.w;
+    let h = s.h;
+    let mid = w / 2;
+    let top = h - panel(s, player);
+    let y = (s.bar() + top) / 2;
+    let status = player.status;
+    let bottom = h - p(94);
+    let muted = 0xbbc3cd;
+    if dirty.top < top {
+        c.fill(rect(0, s.bar(), w, s.view()), 0x181c21);
+        if !player.video {
+            let size = (top - s.bar() - p(84)).clamp(p(56), p(188));
+            let icon = rect(mid - size / 2, y - size / 2 - p(32), size, size);
+            c.rounded(offset(icon, p(6)), p(32), 0x14181d);
+            c.rounded(icon, p(32), 0x354454);
+            c.icon(icon, "\u{e8d6}", size / 2, WHITE);
+            c.text(
+                rect(p(18), icon.bottom + p(13), w - p(36), p(41)),
+                title,
+                p(22),
+                BOLD,
+                WHITE,
+            );
+        }
+    }
+    let dark = 0x090909;
+    let selected = 0xf5f5f6;
+    let accent = 0xff0033;
+    c.fill(rect(0, top, w, h - top), dark);
+    if player.cc {
+        let caption = player
+            .local
+            .as_ref()
+            .map_or(player.cue.as_str(), |t| t.at(status.pos));
+        c.fill(rect(0, top, w, p(58)), 0x090a0c);
+        let width = (w - p(42)).min(p(1240));
+        c.subtitle(
+            rect(mid - width / 2, top + p(3), width, p(53)),
+            caption,
+            p(20),
+        );
+    }
+    if s.clean {
+        return;
+    }
+    if player.settings {
+        c.fill(rect(0, bottom - p(98), w, p(98)), 0x222327);
+        let left = panel_left(s);
+        for (i, label) in ["Качество", "Скорость"].iter().enumerate() {
+            c.left(
+                rect(left, bottom - p(92 - i as i32 * 44), p(93), p(38)),
+                label,
+                p(14),
+                MEDIUM,
+                muted,
+            );
+        }
+        if !player.youtube {
+            let label = if status.picture {
+                format!("Оригинал   ·   {} × {}", status.width, status.height)
+            } else {
+                "Аудиодорожка".into()
+            };
+            c.left(
+                rect(left + p(104), bottom - p(92), p(280), p(38)),
+                &label,
+                p(14),
+                MEDIUM,
+                WHITE,
+            );
+        }
+        options(s, player, |action, r| {
+            let (on, text) = match action {
+                Rate(v) => (v == status.rate, speed(v)),
+                Quality(v) => (
+                    player.wanted == v,
+                    match v {
+                        0 => "Авто".into(),
+                        2160 => "4K".into(),
+                        _ => format!("{v}p"),
+                    },
+                ),
+                _ => return,
+            };
+            c.rounded(
+                r,
+                p(10),
+                if on {
+                    selected
+                } else if action == hover {
+                    0x555861
+                } else {
+                    0x34353b
+                },
+            );
+            c.text(r, &text, p(13), MEDIUM, if on { 0x101114 } else { WHITE });
+        });
+    }
+    let r = s.area(Seek);
+    let center = (r.top + r.bottom) / 2;
+    c.rounded(
+        rect(r.left, center - p(2), r.right - r.left, p(4)),
+        p(2),
+        0x505156,
+    );
+    let width = (status.pos.min(status.duration) * (r.right - r.left).max(0) as u64
+        / status.duration.max(1)) as i32;
+    c.rounded(rect(r.left, center - p(2), width, p(4)), p(2), accent);
+    let rad = p(if hover == Seek { 8 } else { 6 });
+    c.rounded(
+        rect(r.left + width - rad, center - rad, rad * 2, rad * 2),
+        rad,
+        accent,
+    );
+    c.left(
+        rect(p(121), h - p(58), p(154), p(40)),
+        &format!("{}  /  {}", time(status.pos), time(status.duration)),
+        p(14),
+        MEDIUM,
+        WHITE,
+    );
+    let quality = if status.picture {
+        format!("{}p", status.width.min(status.height))
+    } else if status.limited {
+        "Только звук · выше 4K".into()
+    } else {
+        "Аудио".into()
+    };
+    let label = if !status.ready {
+        "Открываю поток…".to_owned()
+    } else {
+        format!("{}{quality}   ·   {}", player.note, speed(status.rate),)
+    };
+    c.text(
+        rect(p(262), h - p(58), (w - p(530)).max(0), p(40)),
+        &label,
+        p(13),
+        MEDIUM,
+        muted,
+    );
+    for (a, icon) in [
+        (
+            Play,
+            if status.playing {
+                "\u{e769}"
+            } else {
+                "\u{e768}"
+            },
+        ),
+        (Mute, if status.muted { "\u{e74f}" } else { "\u{e767}" }),
+        (Captions, "CC"),
+        (Settings, "\u{e713}"),
+        (Mini, "\u{e8a7}"),
+        (Full, if s.full { "\u{e73f}" } else { "\u{e740}" }),
+        (EndMedia, "\u{e711}"),
+    ] {
+        let b = s.area(a);
+        let on = (a == Captions && player.cc) || (a == Settings && player.settings);
+        if hover == a || on || a == Play {
+            c.rounded(b, p(24), if hover == a { 0x484a50 } else { 0x313238 });
+        }
+        if a == Captions {
+            c.text(b, icon, p(16), BOLD, WHITE)
+        } else {
+            c.icon(b, icon, p(if a == Play { 22 } else { 19 }), WHITE)
+        }
+        if on {
+            c.rounded(
+                rect(b.left + p(10), b.bottom - p(4), p(22), p(3)),
+                p(2),
+                accent,
+            )
+        }
+    }
+}
+pub(super) fn panel(s: Screen, player: &Player) -> i32 {
+    s.px(if s.clean { 0 } else { 94 }
+        + if player.cc { 58 } else { 0 }
+        + if player.settings { 98 } else { 0 })
+}
+fn panel_left(s: Screen) -> i32 {
+    s.px(18).max((s.w - s.px(940)) / 2)
+}
+fn speed(v: u32) -> String {
+    format!("{}×", v as f32 / 100.)
+}
+fn options(s: Screen, player: &Player, mut draw: impl FnMut(Action, RECT)) {
+    let left = panel_left(s);
+    let start = left + s.px(96);
+    let cell = |n: usize, i: usize, offset| {
+        let w = (s.w - left - start) / n as i32;
+        rect(
+            start + w * i as i32,
+            s.h - s.px(offset),
+            w - s.px(5),
+            s.px(33),
+        )
+    };
+    for (i, v) in media::RATES.iter().enumerate() {
+        draw(Action::Rate(*v), cell(media::RATES.len(), i, 139));
+    }
+    if player.youtube {
+        let sizes = &player.tracks.sizes;
+        for (i, v) in std::iter::once(0).chain(sizes.iter().copied()).enumerate() {
+            draw(Action::Quality(v), cell(sizes.len() + 1, i, 183));
+        }
+    }
+}
+pub fn hit(s: Screen, player: &Player, x: i32, y: i32) -> Action {
+    use Action::*;
+    if s.clean {
+        return Play;
+    }
+    for a in [Play, Mute, Settings, Captions, Mini, Full, EndMedia, Seek] {
+        if inside(s.area(a), x, y) {
+            return a;
+        }
+    }
+    let mut hit = None;
+    if player.settings && player.status.ready {
+        options(s, player, |a, r| {
+            if inside(r, x, y) {
+                hit = a;
+            }
+        });
+    }
+    hit
+}
+impl Browser {
+    fn switch_stream(&mut self, resume: media::Resume, fallback: Option<media::Resume>) {
+        let Some(mut old) = self.player.take() else {
+            return;
+        };
+        let tab = old.tab;
+        let url = std::mem::take(&mut old.url);
+        let local = old.local.take();
+        let cc = old.cc;
+        let lang = old.language.take();
+        let settings = old.settings;
+        // Never allocate a second decoder while the previous one owns surfaces.
+        drop(old);
+        self.reset_surface();
+        match Player::start(self.video, tab, &url, "video/youtube", resume) {
+            Ok(mut p) => {
+                p.local = local;
+                p.cc = cc;
+                p.language = lang;
+                p.settings = settings;
+                p.fallback = fallback;
+                if fallback.is_none() {
+                    p.note = "Возврат к прежнему качеству   ·   ".into();
+                }
+                if let Some(language) = &p.language {
+                    p.send(&format!("cc {language}"));
+                }
+                self.player = Some(p);
+                self.position_video();
+                self.redraw();
+            }
+            Err(e) => {
+                self.end_media();
+                if tab == self.active {
+                    self.show_doc(Document::message("Плеер недоступен", &e.to_string()), true);
+                } else {
+                    self.tabs[tab].stopped = true;
+                }
+            }
+        }
+    }
+    pub fn toggle_cc(&mut self) {
+        let Some(p) = &mut self.player else { return };
+        if !p.cc && p.local.is_none() && p.language.is_none() {
+            let Some(lang) = p.tracks.languages.first() else {
+                self.media_option(Action::Captions);
+                return;
+            };
+            p.language = Some(lang.clone());
+            p.send(&format!("cc {lang}"));
+        }
+        p.cc = !p.cc;
+        self.position_video();
+        self.redraw();
+    }
+    pub fn media_option(&mut self, a: Action) {
+        let bounds = self.media_bounds();
+        let local = self.media_screen(bounds);
+        let Some(p) = self.player.as_mut().filter(|p| p.tab == self.active) else {
+            return;
+        };
+        match a {
+            Action::Settings => p.settings = !p.settings,
+            Action::Rate(v) => p.send(&format!("rate {v}")),
+            Action::Quality(quality) if p.youtube && p.status.ready && p.wanted != quality => {
+                let prev = media::Resume {
+                    pos: p.status.pos,
+                    quality: p.wanted,
+                    rate: p.status.rate,
+                    paused: !p.status.playing,
+                    muted: p.status.muted,
+                };
+                let target = if quality == 0 {
+                    p.tracks
+                        .sizes
+                        .iter()
+                        .rev()
+                        .find(|&&x| x <= 720)
+                        .copied()
+                        .unwrap_or_default()
+                } else {
+                    quality
+                };
+                if target == p.status.height.min(p.status.width) {
+                    p.wanted = quality;
+                } else {
+                    self.switch_stream(media::Resume { quality, ..prev }, Some(prev));
+                    return;
+                }
+            }
+            Action::Captions => {
+                let choice = caption_menu(self.hwnd, local, bounds, p);
+                match choice {
+                    1 => p.cc = false,
+                    2 => {
+                        if let Some(path) = caption_file(self.hwnd) {
+                            if let Some(t) = media::captions::Timeline::file(&path) {
+                                p.local = Some(t);
+                                p.language = None;
+                                p.cc = true;
+                                p.send("cc off");
+                            } else {
+                                unsafe {
+                                    MessageBoxW(
+                                        self.hwnd,
+                                        w!("Нужен SRT или WebVTT в UTF-8 размером до 1 МиБ."),
+                                        w!("Субтитры"),
+                                        MB_OK | MB_ICONINFORMATION,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    3 => p.cc = true,
+                    10.. => {
+                        if let Some(lang) = p.tracks.languages.get((choice - 10) as usize) {
+                            p.local = None;
+                            p.language = Some(lang.clone());
+                            p.cc = true;
+                            p.cue.clear();
+                            p.send(&format!("cc {lang}"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => return,
+        }
+        self.reveal_controls();
+        self.position_video();
+        self.redraw();
+    }
+}
+fn caption_menu(hwnd: HWND, s: Screen, bounds: RECT, p: &Player) -> i32 {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return 0;
+        }
+        let add = |id: usize, text: &str, checked: bool| {
+            AppendMenuW(
+                menu,
+                if checked { MF_CHECKED } else { MF_STRING },
+                id,
+                wide(text).as_ptr(),
+            );
+        };
+        add(1, "Выкл.", !p.cc);
+        add(2, "Открыть SRT или WebVTT…", false);
+        if p.local.is_some() {
+            add(3, "Из файла", p.cc);
+        }
+        if !p.tracks.languages.is_empty() {
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        }
+        for (i, lang) in p.tracks.languages.iter().enumerate() {
+            let text = match lang.as_str() {
+                "ru" => "Русский",
+                "en" => "English",
+                "de" => "Deutsch",
+                "es" => "Español",
+                "fr" => "Français",
+                "uk" => "Українська",
+                "it" => "Italiano",
+                "ja" => "日本語",
+                "pt" => "Português",
+                _ => lang,
+            };
+            add(10 + i, text, p.cc && p.language.as_ref() == Some(lang));
+        }
+        let area = s.area(Action::Captions);
+        let mut point = POINT {
+            x: bounds.left + area.right,
+            y: bounds.top + area.top,
+        };
+        ClientToScreen(hwnd, &mut point);
+        let id = TrackPopupMenu(
+            menu,
+            TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+            point.x,
+            point.y,
+            0,
+            hwnd,
+            null(),
+        );
+        DestroyMenu(menu);
+        id
+    }
+}
+fn caption_file(hwnd: HWND) -> Option<String> {
+    use windows_sys::Win32::UI::Controls::Dialogs::*;
+    let mut name = [0u16; 4096];
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: w!("Субтитры UTF-8\0*.srt;*.vtt\0"),
+        lpstrFile: name.as_mut_ptr(),
+        nMaxFile: name.len() as u32,
+        lpstrTitle: w!("Открыть субтитры"),
+        Flags: OFN_DONTADDTORECENT
+            | OFN_FILEMUSTEXIST
+            | OFN_NOCHANGEDIR
+            | OFN_PATHMUSTEXIST
+            | OFN_HIDEREADONLY,
+        ..Default::default()
+    };
+    if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
+        return None;
+    }
+    String::from_utf16(&name[..name.iter().position(|x| *x == 0)?]).ok()
+}
