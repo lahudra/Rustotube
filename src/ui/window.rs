@@ -284,11 +284,7 @@ impl Browser {
                 let mut a = self.hit(x, y);
                 if matches!(
                     a,
-                    Action::Challenge
-                        | Action::Passwords
-                        | Action::ResumeView
-                        | Action::SignIn
-                        | Action::OfficialVideo
+                    Action::Challenge | Action::ResumeView | Action::SignIn | Action::OfficialVideo
                 ) {
                     self.act(a);
                     return Some(0);
@@ -297,13 +293,13 @@ impl Browser {
                     self.act(a);
                     return Some(0);
                 }
-                if self.challenge.is_some() && y >= self.screen.bar() {
+                if self.challenge.is_some() && y >= self.screen.bar() && a != Action::Track {
                     return Some(0);
                 }
                 if a == Action::Refresh && (self.find || unsafe { GetFocus() } == self.address) {
                     a = Action::Go
                 }
-                if self.current_media() && inside(self.media_bounds(), x, y) {
+                if self.current_media() && self.on_video(x, y) && a != Action::Track {
                     self.reveal_controls();
                     if a == Action::Volume {
                         self.change_volume(x);
@@ -458,7 +454,7 @@ impl Browser {
                 if self.screen.full {
                     self.restore_pointer();
                 }
-                if self.current_media() && inside(self.media_bounds(), x, y) {
+                if self.current_media() && self.on_video(x, y) {
                     self.reveal_controls();
                 }
                 self.motion(x, y);
@@ -631,6 +627,16 @@ pub fn run() {
                         v.touch()
                     }
                 });
+            }
+            // Wheel events targeted at the embedded player's child are page scrolling,
+            // not a change to the video's time or size. Leave other profiles alone.
+            if msg.message == WM_MOUSEWHEEL
+                && msg.hwnd != hwnd
+                && IsChild(hwnd, msg.hwnd) != 0
+                && app(|b| b.embedded() && !b.screen.full) == Some(true)
+            {
+                SendMessageW(hwnd, WM_MOUSEWHEEL, msg.wParam, msg.lParam);
+                continue;
             }
             // Never turn keyboard input from the verification view into Rustotube commands.
             if app(|b| b.challenge.is_some() && msg.hwnd != b.hwnd && msg.hwnd != b.address)

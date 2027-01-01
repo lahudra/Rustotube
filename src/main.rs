@@ -40,5 +40,8 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--mcp") {
         return mcp::serve();
     }
+    if std::env::args().nth(1).as_deref() == Some("--mcp-window") {
+        std::process::exit(ui::manual_window());
+    }
     ui::run()
 }

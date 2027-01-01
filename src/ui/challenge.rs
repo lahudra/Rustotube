@@ -1,6 +1,8 @@
 //! The panel owns an entire isolated page. No script injection,
 //! host messages, cookie bridge, token handling or access from the MCP server.
+mod handoff;
 use super::*;
+pub(crate) use handoff::manual_window;
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
@@ -93,7 +95,55 @@ fn init() -> WinResult<()> {
     })
 }
 
-// Never infer permission to open an account flow from untrusted markup.
+// Exact top-level sites only. In particular, do not trust arbitrary subdomains
+// of googleusercontent.com (user content). Subresource requests are separate.
+fn google_search(host: &str) -> bool {
+    matches!(
+        host,
+        "google.com"
+            | "www.google.com"
+            | "ipv4.google.com"
+            | "ipv6.google.com"
+            | "sorry.google.com"
+            | "consent.google.com"
+    )
+}
+fn google_verification(host: &str) -> bool {
+    google_search(host)
+        || matches!(
+            host,
+            "accounts.google.com"
+                | "recaptcha.google.com"
+                | "www.recaptcha.net"
+                | "recaptcha.net"
+                | "www.gstatic.com"
+                | "gstatic.com"
+                | "googleusercontent.com"
+        )
+}
+fn same_verifier(origin: &url::Origin, host: &str) -> bool {
+    let url::Origin::Tuple(scheme, url::Host::Domain(from), 443) = origin else {
+        return false;
+    };
+    if scheme != "https" {
+        return false;
+    }
+    let hcaptcha = |s: &str| {
+        matches!(
+            s,
+            "hcaptcha.com" | "www.hcaptcha.com" | "newassets.hcaptcha.com"
+        )
+    };
+    let cloudflare = |s: &str| {
+        matches!(
+            s,
+            "challenges.cloudflare.com" | "challenges-staging.cloudflare.com"
+        )
+    };
+    (google_verification(from) && google_verification(host))
+        || (hcaptcha(from) && hcaptcha(host))
+        || (cloudflare(from) && cloudflare(host))
+}
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Purpose {
     Check,
@@ -103,7 +153,7 @@ pub(super) enum Purpose {
     Mail,
     Site,
 }
-// Only typed account addresses, never arbitrary links/redirects or script navigation.
+// Explicit addresses and the exact account host reached via navigation.
 pub(super) fn account_target(input: &str) -> Option<(Url, Purpose)> {
     let url = allowed(input)?;
     let purpose = match url.domain()? {
@@ -113,6 +163,31 @@ pub(super) fn account_target(input: &str) -> Option<(Url, Purpose)> {
         }
         _ => return None,
     };
+    // A pasted intermediate URL has no corresponding flow in this profile.
+    // Start a fresh flow only on entry, never rewrite live WebView navigation.
+    let mut url = url;
+    if net::google_account(&url) {
+        let entry = match url.path().trim_end_matches('/') {
+            "/v3/signin/identifier" | "/signin/v2/identifier" => Some("/ServiceLogin"),
+            "/lifecycle/steps/signup/unknownerror" => Some("/signup"),
+            _ => None,
+        };
+        if let Some(path) = entry {
+            let query = url
+                .query_pairs()
+                .filter(|(key, _)| {
+                    matches!(key.as_ref(), "continue" | "hl" | "service" | "authuser")
+                })
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect::<Vec<_>>();
+            url.set_path(path);
+            url.set_fragment(None);
+            url.set_query(None);
+            if !query.is_empty() {
+                url.query_pairs_mut().extend_pairs(query);
+            }
+        }
+    }
     Some((url, purpose))
 }
 const EMBED_HOST: &str = "player.rustotube.example";
@@ -128,7 +203,7 @@ fn player_html(watch: &Url, start: u32) -> Option<String> {
     crate::engine::youtube::valid(&id).then(||format!(r#"<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; frame-src https://www.youtube-nocookie.com; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><style>html,body,iframe{{margin:0;width:100%;height:100%;display:block;border:0;background:black}}</style></head><body><iframe title="YouTube" allow="autoplay; encrypted-media; fullscreen" referrerpolicy="strict-origin-when-cross-origin" src="https://www.youtube-nocookie.com/embed/{id}?playsinline=1&amp;autoplay=1&amp;start={start}" allowfullscreen></iframe></body></html>"#))
 }
 impl Purpose {
-    // Only explicit account actions can access a durable user data folder.
+    // A private tab always uses an ephemeral environment.
     fn persistent(self, private: bool) -> Option<&'static str> {
         if private { None } else { self.profile() }
     }
@@ -151,28 +226,39 @@ impl Purpose {
         };
         let host = url.domain().unwrap_or_default();
         match self {
-            Self::Check | Self::Site | Self::Embed => false,
-            Self::Search => host == "consent.google.com",
+            Self::Site | Self::Embed => false,
+            Self::Search | Self::Check => same_verifier(origin, host),
+            Self::Mail | Self::YouTube if google_verification(host) => true,
             Self::YouTube => matches!(
                 host,
-                "accounts.google.com"
-                    | "www.youtube.com"
+                "www.youtube.com"
                     | "accounts.youtube.com"
                     | "consent.youtube.com"
                     | "myaccount.google.com"
             ),
             Self::Mail => matches!(
                 host,
-                "accounts.google.com"
-                    | "mail.google.com"
-                    | "myaccount.google.com"
-                    | "consent.google.com"
-                    | "workspace.google.com"
+                "mail.google.com" | "myaccount.google.com" | "workspace.google.com"
             ),
         }
     }
 }
+// A Google /sorry challenge can originate on a YouTube watch page. Only
+// permit the advertised HTTPS YouTube origin, never an arbitrary continue=.
+fn youtube_return(url: &Url) -> Option<url::Origin> {
+    if !url.domain().is_some_and(google_search) || !url.path().starts_with("/sorry/") {
+        return None;
+    }
+    let (_, dest) = url.query_pairs().find(|(k, _)| k == "continue")?;
+    let target = allowed(&dest)?;
+    matches!(
+        target.domain()?,
+        "youtube.com" | "www.youtube.com" | "m.youtube.com"
+    )
+    .then(|| target.origin())
+}
 pub(super) struct View {
+    return_origin: RefCell<Option<url::Origin>>,
     purpose: Purpose,
     original: Url,
     current: RefCell<String>,
@@ -182,6 +268,7 @@ pub(super) struct View {
     touched: Cell<Instant>,
     hwnd: HWND,
     bounds: Cell<Bounds>,
+    frame_host: HWND,
     dark: Cell<bool>,
     controller: RefCell<Option<ICoreWebView2Controller>>,
     started: Instant,
@@ -196,6 +283,11 @@ impl Drop for View {
         if let Some(c) = self.controller.get_mut().take() {
             unsafe {
                 let _ = c.Close();
+            }
+        }
+        if !self.frame_host.is_null() {
+            unsafe {
+                DestroyWindow(self.frame_host);
             }
         }
     }
@@ -237,7 +329,35 @@ impl View {
         };
         let path = windows::core::HSTRING::from(folder.as_os_str());
         let profile = Rc::new(Profile(temporary));
+        // Embedded content is clipped independently from browser chrome. The host
+        // exists only for an official iframe, not a second WebView or decoder.
+        let frame_host = if purpose == Purpose::Embed {
+            let h = unsafe {
+                CreateWindowExW(
+                    0,
+                    w!("STATIC"),
+                    null(),
+                    WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                    0,
+                    0,
+                    1,
+                    1,
+                    hwnd,
+                    null_mut(),
+                    null_mut(),
+                    null(),
+                )
+            };
+            if h.is_null() {
+                return Err(E_FAIL.into());
+            }
+            h
+        } else {
+            null_mut()
+        };
         let view = Rc::new(Self {
+            return_origin: RefCell::new(None),
+            frame_host,
             hwnd,
             original: url.clone(),
             purpose,
@@ -250,7 +370,7 @@ impl View {
             follow: RefCell::new(None),
             fullscreen: Cell::new(None),
             touched: Cell::new(Instant::now()),
-            bounds: Cell::new(bounds(s)),
+            bounds: Cell::new(bounds(s, purpose)),
             dark: Cell::new(false),
             controller: RefCell::new(None),
             started: Instant::now(),
@@ -322,7 +442,15 @@ impl View {
         unsafe {
             let opts = env.CreateCoreWebView2ControllerOptions()?;
             opts.SetIsInPrivateModeEnabled(self.profile.0.is_some())?;
-            env.CreateCoreWebView2ControllerWithOptions(Window(self.hwnd), &opts, &handler)
+            env.CreateCoreWebView2ControllerWithOptions(
+                Window(if self.frame_host.is_null() {
+                    self.hwnd
+                } else {
+                    self.frame_host
+                }),
+                &opts,
+                &handler,
+            )
         }
     }
     fn colors(&self, c: &ICoreWebView2Controller) {
@@ -394,7 +522,25 @@ impl View {
                         let Some(v) = weak.upgrade() else {
                             return args.SetCancel(true);
                         };
-                        let ok = v.purpose.permits(&origin, &uri);
+                        let account = allowed(&uri).is_some_and(|url| net::google_account(&url))
+                            && !matches!(
+                                v.purpose,
+                                Purpose::YouTube | Purpose::Mail | Purpose::Embed
+                            );
+                        let returning = v.purpose == Purpose::Search
+                            && v.return_origin
+                                .borrow()
+                                .as_ref()
+                                .is_some_and(|site| permitted(site, &uri));
+                        let ok = !account && (v.purpose.permits(&origin, &uri) || returning);
+                        if account
+                            && (same_verifier(&origin, "accounts.google.com") || {
+                                let mut user = windows::core::BOOL::default();
+                                args.IsUserInitiated(&mut user).is_ok() && user.as_bool()
+                            })
+                        {
+                            v.follow.replace(Some(uri.clone()));
+                        }
                         // User clicks can leave an anonymous search panel; never transfer a profile.
                         if !ok && v.purpose == Purpose::Search {
                             let mut user = windows::core::BOOL::default();
@@ -411,6 +557,11 @@ impl View {
                         } else if v.purpose != Purpose::Embed
                             && let Some(next) = allowed(&uri)
                         {
+                            if v.purpose == Purpose::Search
+                                && let Some(target) = youtube_return(&next)
+                            {
+                                v.return_origin.replace(Some(target));
+                            }
                             v.current.replace(next.origin().ascii_serialization());
                             if !v.can_fullscreen() {
                                 v.fullscreen.set(Some(false));
@@ -429,14 +580,16 @@ impl View {
                         a.SetHandled(true)?;
                         let mut user = windows::core::BOOL::default();
                         if let Some(v) = weak.upgrade()
-                            && v.purpose == Purpose::Search
+                            && v.purpose != Purpose::Embed
                             && a.IsUserInitiated(&mut user).is_ok()
                             && user.as_bool()
                         {
                             let mut uri = PWSTR::null();
                             a.Uri(&mut uri)?;
                             let dest = take_pwstr(uri);
-                            if allowed(&dest).is_some() {
+                            if allowed(&dest).is_some_and(|u| {
+                                v.purpose == Purpose::Search || net::google_account(&u)
+                            }) {
                                 v.follow.replace(Some(dest));
                             }
                         }
@@ -590,23 +743,37 @@ impl View {
             || (self.purpose == Purpose::YouTube
                 && self.current.borrow().as_str() == "https://www.youtube.com")
     }
-    pub fn resize(&self, s: Screen, frame: RECT) {
-        self.bounds.set(if s.full {
+    pub fn resize(&self, s: Screen, frame: RECT, top: i32) {
+        self.bounds.set(if self.purpose == Purpose::Embed {
+            let width = (frame.right - frame.left).max(1);
+            let height = (frame.bottom - frame.top).max(1);
+            unsafe {
+                SetWindowPos(
+                    self.frame_host,
+                    HWND_TOP,
+                    frame.left,
+                    frame.top,
+                    width,
+                    height,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                player::clip_child(self.frame_host, frame, top);
+            }
+            Bounds {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            }
+        } else if s.full {
             Bounds {
                 left: 0,
                 top: 0,
                 right: s.w,
                 bottom: s.h,
             }
-        } else if self.purpose == Purpose::Embed {
-            Bounds {
-                left: frame.left,
-                top: frame.top,
-                right: frame.right,
-                bottom: frame.bottom,
-            }
         } else {
-            bounds(s)
+            bounds(s, self.purpose)
         });
         if let Some(c) = self.controller.borrow().as_ref() {
             unsafe {
@@ -673,8 +840,8 @@ impl View {
             "Вернуться на сайт"
         }
     }
-    pub(super) fn durable(&self) -> bool {
-        self.profile.0.is_none()
+    pub(super) fn show_strip(&self) -> bool {
+        self.purpose == Purpose::Check
     }
     pub fn label(&self) -> String {
         if self.controller.borrow().is_none() {
@@ -685,12 +852,21 @@ impl View {
         }
         match self.purpose {
             Purpose::Embed => "Официальный плеер YouTube",
-            Purpose::Search => "Поиск Google · временный профиль",
             Purpose::Check => "После галочки нажмите Submit или «Продолжить» на самой странице.",
             _ if self.profile.0.is_some() => "Инкогнито · временная панель",
             _ => "Профиль на этом устройстве",
         }
         .into()
+    }
+    pub fn back_exits(&self) -> bool {
+        !self.show_strip()
+            && self.controller.borrow().as_ref().is_none_or(|c| unsafe {
+                let mut back = windows::core::BOOL::default();
+                c.CoreWebView2()
+                    .and_then(|w| w.CanGoBack(&mut back))
+                    .is_ok()
+                    && !back.as_bool()
+            })
     }
     pub fn go(&self, d: i32) {
         self.touch();
@@ -713,6 +889,11 @@ impl View {
         }
     }
     pub(super) fn navigate(&self, dest: &str) -> bool {
+        if let Some((entry, _)) = account_target(dest)
+            && (!matches!(self.purpose, Purpose::Mail | Purpose::YouTube) || entry.as_str() != dest)
+        {
+            return false;
+        }
         if !self.purpose.permits(&self.original.origin(), dest) {
             return false;
         }
@@ -806,19 +987,22 @@ fn profile_budget_has_a_short_grace_period() {
     assert_eq!(n.get(), 0);
     assert!(over_budget(true, 401 * MIB, &n));
 }
-fn bounds(s: Screen) -> Bounds {
+fn bounds(s: Screen, purpose: Purpose) -> Bounds {
+    let top = s.bar()
+        + if purpose == Purpose::Check {
+            s.px(46)
+        } else {
+            0
+        };
     Bounds {
-        top: s.bar() + s.px(46),
-        bottom: s.h.max(s.bar() + s.px(47)),
+        top,
+        bottom: s.h.max(top + 1),
         left: 0,
         right: s.w.max(1),
     }
 }
 pub(super) fn close_button(s: Screen) -> RECT {
     rect(s.w - s.px(126), s.bar() + s.px(6), s.px(112), s.px(34))
-}
-pub(super) fn password_button(s: Screen) -> RECT {
-    rect(s.px(12), s.bar() + s.px(6), s.px(106), s.px(34))
 }
 pub(super) fn resume_button(s: Screen) -> RECT {
     rect(s.w - s.px(302), s.bar() + s.px(6), s.px(166), s.px(34))
@@ -834,6 +1018,11 @@ pub(super) fn launch_button(s: Screen) -> RECT {
 impl Browser {
     pub(super) fn web_video(&self) -> bool {
         self.challenge.as_ref().is_some_and(|v| v.can_fullscreen())
+    }
+    pub(super) fn resize_view(&self) {
+        if let Some(view) = &self.challenge {
+            view.resize(self.screen, self.media_bounds(), self.video_top());
+        }
     }
     pub(super) fn embedded(&self) -> bool {
         self.challenge
@@ -852,9 +1041,7 @@ impl Browser {
         let Some(url) = allowed(self.url()) else {
             return;
         };
-        let google = self.page.as_ref().and_then(|p| p.widget.as_deref()) == Some("Google")
-            && url.origin().ascii_serialization() == "https://www.google.com"
-            && url.path() == "/search";
+        let google = url.domain().is_some_and(google_search);
         self.start_view(
             url,
             if google {
@@ -919,12 +1106,18 @@ impl Browser {
     }
     fn start_view_at(&mut self, url: Url, purpose: Purpose, start: u32) {
         if self.challenge.is_some() {
-            return;
+            if purpose.profile().is_none() {
+                return;
+            }
+            self.close_challenge();
         }
-        if self.player.is_some() {
-            self.alert("Сначала остановите плеер, чтобы открыть панель.");
-            self.redraw();
-            return;
+        self.play_requested = None;
+        if let Some(p) = &self.player {
+            if p.tab != self.active {
+                self.tabs[p.tab].stopped = true;
+            }
+            // Drop waits for the decoder before a WebView environment starts.
+            self.end_media();
         }
         if let Some(loader) = &self.loader {
             loader.cancel()
@@ -958,8 +1151,8 @@ impl Browser {
             Ok(view) if unsafe { SetTimer(self.hwnd, TIMER, 500, None) } != 0 => {
                 view.apply_theme(self.dark());
                 set_text(self.address, &view.origin());
-                view.resize(self.screen, self.media_bounds());
                 self.challenge = Some(view);
+                self.resize_view();
                 self.notice = None
             }
             _ if purpose.profile().is_some() => self.alert(UNAVAILABLE),
@@ -988,7 +1181,11 @@ impl Browser {
         let follow = v.follow.borrow_mut().take();
         if let Some(dest) = follow {
             self.close_challenge();
-            self.visit(dest);
+            if let Some((url, purpose)) = account_target(&dest) {
+                self.start_view(url, purpose)
+            } else {
+                self.visit(dest);
+            }
             return;
         }
         if let Some(request) = v.fullscreen.take()
@@ -1112,4 +1309,104 @@ fn persistent_profiles_are_explicit() {
     let origin = allowed("https://example.org").unwrap().origin();
     assert!(!Purpose::Site.permits(&origin, "https://accounts.google.com/"));
     assert!(Purpose::Site.permits(&origin, "https://example.org/user"));
+}
+
+#[test]
+fn verifier_redirects_are_scoped_to_their_own_https_family() {
+    let origin = allowed("https://ipv4.google.com/sorry/index")
+        .unwrap()
+        .origin();
+    for purpose in [
+        Purpose::Search,
+        Purpose::Check,
+        Purpose::Mail,
+        Purpose::YouTube,
+    ] {
+        for target in [
+            "www.google.com/search?q=abc",
+            "google.com",
+            "consent.google.com",
+            "accounts.google.com",
+            "www.gstatic.com",
+            "googleusercontent.com",
+        ] {
+            assert!(
+                purpose.permits(&origin, &format!("https://{target}")),
+                "{target}"
+            );
+        }
+        for fake in [
+            "https://www.google.com.evil.test/",
+            "https://google.com@evil.test/",
+            "https://unrelated.googleusercontent.com/",
+            "http://google.com",
+            "https://accounts.google.com:8443/",
+        ] {
+            assert!(!purpose.permits(&origin, fake));
+        }
+    }
+    let other = allowed("https://example.org/").unwrap().origin();
+    assert!(!Purpose::Check.permits(&other, "https://www.google.com/"));
+    let captcha = allowed("https://www.hcaptcha.com/").unwrap().origin();
+    assert!(Purpose::Check.permits(&captcha, "https://hcaptcha.com/"));
+    assert!(!Purpose::Check.permits(&captcha, "https://consent.google.com/"));
+}
+#[test]
+fn sorry_continuation_does_not_grant_arbitrary_origins() {
+    for (host, accepted) in [
+        ("www.youtube.com", true),
+        ("youtube.com.evil.test", false),
+        ("example.org", false),
+    ] {
+        let mut u = allowed("https://www.google.com/sorry/index").unwrap();
+        u.query_pairs_mut()
+            .append_pair("continue", &format!("https://{host}/watch?v=abc12345678"));
+        assert_eq!(youtube_return(&u).is_some(), accepted);
+        u.set_path("/search");
+        assert!(youtube_return(&u).is_none());
+    }
+}
+#[test]
+fn account_entry_restarts_stale_steps_and_keeps_recovery() {
+    for (path, entry) in [
+        ("/v3/signin/identifier", "/ServiceLogin"),
+        ("/lifecycle/steps/signup/unknownerror", "/signup"),
+        ("/signin/recovery", "/signin/recovery"),
+    ] {
+        let (url, purpose) = account_target(&format!(
+            "https://accounts.google.com{path}?continue=https%3A%2F%2Fwww.google.com%2F"
+        ))
+        .unwrap();
+        assert_eq!(url.path(), entry);
+        assert!(net::google_account(&url));
+        assert_eq!(
+            url.query_pairs().next().unwrap().1,
+            "https://www.google.com/"
+        );
+        assert_eq!(purpose.persistent(false), Some("Google"));
+        assert_eq!(purpose.persistent(true), None);
+    }
+    assert!(account_target("https://accounts.google.com.example.org/").is_none());
+}
+#[test]
+fn normal_webviews_start_under_the_browser_bar() {
+    for tabs in [1, 3] {
+        let s = Screen {
+            w: 1366,
+            h: 768,
+            dpi: 144,
+            tabs,
+            ..Default::default()
+        };
+        for purpose in [
+            Purpose::Search,
+            Purpose::Mail,
+            Purpose::Site,
+            Purpose::YouTube,
+        ] {
+            assert_eq!(bounds(s, purpose).top, s.bar());
+            assert_eq!(bounds(s, purpose).bottom, s.h);
+        }
+        assert_eq!(bounds(s, Purpose::Check).top, s.bar() + s.px(46));
+    }
 }

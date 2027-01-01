@@ -22,6 +22,36 @@ fn time(ms: u64) -> String {
         format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
     }
 }
+// Keep decoded dimensions fixed while scrolling: crop the child window, never
+// rescale a partially visible frame or allocate another video surface.
+pub(super) fn clip_child(child: HWND, frame: RECT, top: i32) {
+    let cut = (top - frame.top).clamp(0, (frame.bottom - frame.top).max(0));
+    unsafe {
+        let region = if cut == 0 {
+            null_mut()
+        } else {
+            CreateRectRgn(0, cut, frame.right - frame.left, frame.bottom - frame.top)
+        };
+        if SetWindowRgn(child, region, 1) == 0 && !region.is_null() {
+            DeleteObject(region);
+        }
+    }
+}
+fn video_viewport(frame: RECT, top: i32, reserve: i32) -> (i32, i32) {
+    let height = (frame.bottom - frame.top - reserve).max(1);
+    (height, (top - frame.top).clamp(0, height))
+}
+#[test]
+fn scroll_clips_without_resizing_the_decoder() {
+    let frame = rect(30, 140, 1280, 720);
+    for (scroll, cut) in [(0, 0), (100, 80), (660, 640), (999, 720)] {
+        let moved = offset(frame, -scroll);
+        let (height, crop) = video_viewport(moved, 120, 0);
+        assert_eq!(height, 720);
+        assert_eq!(crop, cut);
+        assert_eq!(moved.top + crop + height - crop, frame.bottom - scroll);
+    }
+}
 impl Browser {
     pub fn current_media(&self) -> bool {
         !self.modes.mini && self.player.as_ref().is_some_and(|p| p.tab == self.active)
@@ -40,7 +70,7 @@ impl Browser {
         }
         unsafe {
             KillTimer(self.hwnd, TICK);
-            ShowWindow(self.video, SW_HIDE);
+            ShowWindow(self.viewport, SW_HIDE);
         }
         if self.player.take().is_some() {
             self.reset_surface()
@@ -51,7 +81,7 @@ impl Browser {
         unsafe {
             DestroyWindow(self.video);
         }
-        self.video = Self::surface(self.hwnd);
+        self.video = Self::surface(self.viewport);
     }
     pub fn start_media(&mut self, url: String, mime: &str) {
         self.loading = false;
@@ -118,9 +148,21 @@ impl Browser {
                 )
             })
         {
-            return rect(b.x, s.bar() + b.y, b.width, b.height);
+            return rect(b.x, s.bar() + b.y - self.scroll, b.width, b.height);
         }
         rect(0, s.bar(), s.w, s.view())
+    }
+    pub(super) fn video_top(&self) -> i32 {
+        if self.screen.full {
+            0
+        } else if self.poster() {
+            self.screen.bar() + self.yt_top()
+        } else {
+            self.screen.bar()
+        }
+    }
+    pub(super) fn on_video(&self, x: i32, y: i32) -> bool {
+        y >= self.video_top() && inside(self.media_bounds(), x, y)
     }
     pub(super) fn media_screen(&self, r: RECT) -> Screen {
         Screen {
@@ -137,6 +179,9 @@ impl Browser {
         }
     }
     pub fn position_video(&self) {
+        self.place_video(false)
+    }
+    pub(super) fn place_video(&self, scrolling: bool) {
         let s = self.screen;
         unsafe {
             if !self.overlay.is_null()
@@ -150,8 +195,18 @@ impl Browser {
                 && let Some(p) = &self.player
             {
                 let r = modes::mini(s);
+                let height = (r.bottom - r.top - s.px(36)).max(1);
                 SetWindowPos(
                     self.video,
+                    HWND_TOP,
+                    0,
+                    0,
+                    r.right - r.left,
+                    height,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                SetWindowPos(
+                    self.viewport,
                     HWND_TOP,
                     r.left,
                     r.top,
@@ -165,17 +220,37 @@ impl Browser {
                 && p.tab == self.active
             {
                 let r = self.media_bounds();
+                let top = self.video_top();
+                if r.bottom <= top || r.top >= s.h {
+                    ShowWindow(self.viewport, SW_HIDE);
+                    if !self.overlay.is_null() {
+                        ShowWindow(self.overlay, SW_HIDE);
+                    }
+                    return;
+                }
                 let h = panel(s, p).min(r.bottom - r.top);
                 let reserve = if self.overlay.is_null() { h } else { 0 };
-                MoveWindow(
+                let (height, crop) = video_viewport(r, top, reserve);
+                // Media Foundation may repaint the entire target HWND. Clip its parent
+                // instead of moving the swap chain across the browser's controls.
+                SetWindowPos(
                     self.video,
-                    r.left,
-                    r.top,
+                    HWND_TOP,
+                    0,
+                    -crop,
                     r.right - r.left,
-                    (r.bottom - r.top - reserve).max(1),
-                    1,
+                    height,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
-                ShowWindow(self.video, SW_SHOWNOACTIVATE);
+                SetWindowPos(
+                    self.viewport,
+                    HWND_TOP,
+                    r.left,
+                    r.top + crop,
+                    r.right - r.left,
+                    height - crop,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
                 if !self.overlay.is_null() && h > 0 {
                     SetWindowPos(
                         self.overlay,
@@ -186,11 +261,18 @@ impl Browser {
                         h,
                         SWP_NOACTIVATE | SWP_SHOWWINDOW,
                     );
+                    clip_child(
+                        self.overlay,
+                        rect(r.left, r.bottom - h, r.right - r.left, h),
+                        top,
+                    );
                     self.redraw_overlay();
                 }
-                p.send("update");
+                if !scrolling {
+                    p.send("update");
+                }
             } else {
-                ShowWindow(self.video, SW_HIDE);
+                ShowWindow(self.viewport, SW_HIDE);
             }
         }
     }

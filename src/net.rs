@@ -580,6 +580,16 @@ fn request(mut url: Url, kind: Fetch<'_>, active: impl Fn() -> Result<()>) -> Re
             if matches!(kind, Fetch::Media(_)) && !(video_cdn(&url) && video_cdn(&next)) {
                 return Err(INVALID.into());
             }
+            if matches!(kind, Fetch::Page) && google_account(&next) {
+                return Ok(Request {
+                    req,
+                    _connection: connection,
+                    _session: owned,
+                    url: next,
+                    status,
+                    mime: String::new(),
+                });
+            }
             url = next;
             continue;
         }
@@ -696,6 +706,15 @@ fn external_script(
 fn fetch(s: &str, cancelled: impl Fn() -> bool) -> Response {
     navigate(s, false, 1280, cancelled)
 }
+// The native loader must not consume single-use sign-in redirects or render a
+// partial account form. This applies only to top-level interactive navigation.
+pub fn google_account(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.domain() == Some("accounts.google.com")
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
 fn navigate(s: &str, js: bool, width: i32, cancelled: impl Fn() -> bool) -> Response {
     let url = web(s, None)?;
     let start = Instant::now();
@@ -707,6 +726,12 @@ fn navigate(s: &str, js: bool, width: i32, cancelled: impl Fn() -> bool) -> Resp
         }
     };
     let response = request(url, Fetch::Page, active)?;
+    if google_account(&response.url) {
+        return Ok((
+            response.url.into(),
+            Resource::page(Document::message("Google", "Открываем форму входа…"), None),
+        ));
+    }
     display(response, js, width, active)
 }
 fn display(

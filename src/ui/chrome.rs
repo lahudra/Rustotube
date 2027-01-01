@@ -27,7 +27,6 @@ pub enum Action {
     SignIn,
     OfficialVideo,
     Mail,
-    Passwords,
     Quick(usize),
     Theme,
     Link(u16),

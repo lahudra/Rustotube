@@ -2,6 +2,7 @@ mod dialog;
 mod vault;
 use crate::engine::Check;
 mod challenge;
+pub(crate) use challenge::manual_window;
 mod chrome;
 mod draw;
 mod glass;
@@ -122,6 +123,7 @@ const DOM_TICK: usize = 72;
 struct Browser {
     hwnd: HWND,
     video: HWND,
+    viewport: HWND,
     overlay: HWND,
     play_requested: Option<String>,
     playback_error: Option<String>,
@@ -198,7 +200,7 @@ impl Browser {
                 0,
                 w!("STATIC"),
                 null(),
-                WS_CHILD | 0x4 | WS_DISABLED,
+                WS_CHILD | WS_CLIPCHILDREN | 0x4 | WS_DISABLED,
                 0,
                 0,
                 1,
@@ -242,11 +244,13 @@ impl Browser {
         unsafe {
             ShowWindow(search, SW_HIDE);
         }
-        let video = Self::surface(hwnd);
+        let viewport = Self::surface(hwnd);
+        let video = Self::surface(viewport);
 
         let mut b = Self {
             hwnd,
             video,
+            viewport,
             overlay: null_mut(),
             play_requested: None,
             playback_error: None,
@@ -376,9 +380,7 @@ impl Browser {
         } else {
             self.scroll = self.scroll.min(self.max_scroll())
         }
-        if let Some(view) = &self.challenge {
-            view.resize(self.screen, self.media_bounds());
-        }
+        self.resize_view();
         self.position_video();
         self.position_search();
         self.next_photo();
@@ -568,6 +570,13 @@ impl Browser {
                 }
                 Ok((url, net::Resource::Media(mime))) => self.start_media(url, mime),
                 Ok((url, net::Resource::Page(doc, program))) => {
+                    if let Some((u, purpose)) =
+                        challenge::account_target(&url).filter(|(u, _)| net::google_account(u))
+                    {
+                        self.loading = false;
+                        self.travel_to_account(u, purpose);
+                        return;
+                    }
                     self.attach(program);
                     self.history[self.index].url = url;
                     self.sync_address();
@@ -617,6 +626,14 @@ impl Browser {
             )
         }
     }
+    fn travel_to_account(&mut self, url: url::Url, purpose: challenge::Purpose) {
+        self.history[self.index].url = url.to_string();
+        self.show_doc(
+            Document::message("Google", "Нажмите F5, чтобы снова открыть страницу входа."),
+            false,
+        );
+        self.start_view(url, purpose);
+    }
     fn visit(&mut self, url: String) {
         self.tabs[self.active].stopped = false;
         let jump = !self.failed
@@ -634,7 +651,9 @@ impl Browser {
         self.open(jump)
     }
     fn travel(&mut self, d: i32) {
-        if self.embedded() && d != 0 {
+        if self.embedded() && d != 0
+            || d == -1 && self.challenge.as_ref().is_some_and(|v| v.back_exits())
+        {
             self.close_challenge();
             return;
         }
@@ -731,6 +750,12 @@ impl Browser {
             self.end_media();
         }
         self.position_video();
+        if let Some((u, purpose)) =
+            challenge::account_target(self.url()).filter(|(u, _)| net::google_account(u))
+        {
+            self.travel_to_account(u, purpose);
+            return;
+        }
         if self.tabs[self.active].stopped {
             self.show_doc(Document::message("Плеер остановлен","Нажмите F5 для повторного открытия. Одновременно воспроизводится только один поток."),true);
             return;
@@ -816,14 +841,23 @@ impl Browser {
         (self.layout.height - self.screen.view()).max(0)
     }
     fn scroll_to(&mut self, y: i32) {
-        if self.current_media() || self.embedded() {
+        if self.screen.full
+            || self.challenge.is_some() && !self.embedded()
+            || self.current_media() && !self.poster()
+        {
             return;
         }
         let y = y.clamp(0, self.max_scroll());
         if self.scroll != y {
             self.scroll = y;
+            if self.embedded() {
+                self.resize_view();
+            } else if self.current_media() {
+                self.place_video(true);
+            }
             self.position_search();
             self.hover = Action::None;
+            self.next_photo();
             self.dirty(rect(
                 0,
                 self.screen.bar(),
@@ -876,9 +910,16 @@ impl Browser {
             }
             return s.hit(x, y, self.home());
         }
+        if x >= s.w - s.px(15)
+            && self.max_scroll() > 0
+            && !s.full
+            && (self.challenge.is_none() || self.embedded())
+        {
+            return Action::Track;
+        }
         if self.current_media() {
             let r = self.media_bounds();
-            if inside(r, x, y) {
+            if self.on_video(x, y) {
                 let p = self.player.as_ref().unwrap();
                 let local = self.media_screen(r);
                 let hit = player::hit(local, p, x - r.left, y - r.top);
@@ -905,7 +946,7 @@ impl Browser {
                 }
                 return Action::None;
             }
-            if let Some(b) = self.layout.hit(x, y - s.bar())
+            if let Some(b) = self.layout.hit(x, y - s.bar() + self.scroll)
                 && let Some(st) = self.page.as_ref().and_then(|d| d.style(b))
                 && st.link > 2
             {
@@ -914,9 +955,10 @@ impl Browser {
             return Action::None;
         }
         if let Some(v) = &self.challenge {
-            return if v.durable() && inside(challenge::password_button(s), x, y) {
-                Action::Passwords
-            } else if inside(challenge::resume_button(s), x, y) {
+            if !v.show_strip() {
+                return Action::None;
+            }
+            return if inside(challenge::resume_button(s), x, y) {
                 Action::ResumeView
             } else if inside(challenge::close_button(s), x, y) {
                 Action::Challenge
@@ -927,17 +969,10 @@ impl Browser {
         if inside(challenge::launch_button(s), x, y) && self.has_challenge() {
             return Action::Challenge;
         }
-        if x >= s.w - s.px(15) && self.max_scroll() > 0 {
-            return Action::Track;
-        }
         if self.video_search() {
             if self.playback_error.is_some()
                 && self.poster()
-                && inside(
-                    youtube::official(s, offset(self.media_bounds(), -self.scroll)),
-                    x,
-                    y,
-                )
+                && inside(youtube::official(s, self.media_bounds()), x, y)
                 && y >= s.bar() + self.yt_top()
             {
                 return Action::OfficialVideo;
@@ -1023,7 +1058,6 @@ impl Browser {
                         self.dirty(rect(s.w - s.px(84), 0, s.px(84), s.px(54)))
                     }
                     Action::Challenge
-                    | Action::Passwords
                     | Action::SignIn
                     | Action::OfficialVideo
                     | Action::ResumeView
@@ -1141,7 +1175,6 @@ impl Browser {
             },
             Action::Theme => self.show_themes(),
             Action::Mail => self.account(true),
-            Action::Passwords => self.passwords(),
             Action::SignIn => self.account(false),
             Action::OfficialVideo => self.official_video(),
             Action::ResumeView if self.embedded() => self.toggle_full(),
@@ -1606,6 +1639,9 @@ impl Browser {
                 && !self.embedded()
             {
                 c.fill(dirty, surface);
+                if !view.show_strip() {
+                    return;
+                }
                 c.fill(
                     rect(0, s.bar(), s.w, p(46)),
                     if dark { 0x1b1d22 } else { 0xeff3f9 },
@@ -1622,41 +1658,7 @@ impl Browser {
                     },
                 );
                 c.text(resume, view.action(), p(14), MEDIUM, WHITE);
-                let left = if view.durable() {
-                    let key = challenge::password_button(s);
-                    c.rounded(
-                        key,
-                        p(14),
-                        if self.hover == Action::Passwords {
-                            ACCENT
-                        } else if dark {
-                            0x323b4a
-                        } else {
-                            0xd8e6f8
-                        },
-                    );
-                    let color = if dark || self.hover == Action::Passwords {
-                        WHITE
-                    } else {
-                        INK
-                    };
-                    c.icon(
-                        rect(key.left + p(5), key.top, p(29), p(34)),
-                        "\u{e8d7}",
-                        p(15),
-                        color,
-                    );
-                    c.left(
-                        rect(key.left + p(36), key.top, p(67), p(34)),
-                        "Пароли",
-                        p(14),
-                        MEDIUM,
-                        color,
-                    );
-                    key.right + p(10)
-                } else {
-                    p(12)
-                };
+                let left = p(12);
                 c.text(
                     rect(left, s.bar(), resume.left - left - p(10), p(46)),
                     &view.label(),
@@ -1936,7 +1938,7 @@ impl Browser {
                 } else if self.video_search() {
                     self.draw_youtube(c, f == self.search);
                 }
-                if scrollable && !playing && !self.embedded() {
+                if scrollable && !s.full {
                     c.rounded(
                         thumb,
                         p(4),
