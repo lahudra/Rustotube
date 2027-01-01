@@ -333,6 +333,7 @@
           wait,
           messages: messages.splice(0),
           controls: options.agent ? controls().map(info) : undefined,
+          extracted: options.agent ? extracted : undefined,
           proposal,
           failure,
         });
@@ -356,7 +357,7 @@
               source: cmd.from < 0 ? parent : frames[cmd.from],
             }),
           );
-      else if (options.agent && cmd.op !== 'timer') interact(cmd);
+      else if (options.agent && cmd.op !== 'timer') agentAction(cmd);
       return;
     }
     doc.readyState = 'interactive';

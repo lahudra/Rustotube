@@ -117,7 +117,7 @@ impl Browser {
     pub(super) fn choose_theme(&mut self, id: usize) {
         if let Some(&choice) = Theme::ALL.get(id.wrapping_sub(30)) {
             self.theme = choice;
-            if choice.save().is_err() {
+            if !self.incognito() && choice.save().is_err() {
                 self.notice = Some("Не удалось сохранить тему");
             }
             self.update_theme();

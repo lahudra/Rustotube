@@ -201,13 +201,11 @@ impl Glass {
             rect(s.w - s.px(84), s.px(20), s.px(84), s.px(20)),
             |x, y| {
                 let lights = [(24, 0xff5f57), (68, 0xffbd2e), (46, 0x28c840)];
-                if y < s.px(21) || y > s.px(39) {
-                    return base;
-                }
+
                 for (cx, color) in lights {
                     let dx = x as f32 + 0.5 - (s.w - s.px(cx)) as f32;
                     let dy = y as f32 + 0.5 - s.px(30) as f32;
-                    let d = dx.hypot(dy) - s.px(7) as f32;
+                    let d = dx.hypot(dy) - s.px(9) as f32;
                     if d < 0.5 {
                         let edge = mix(color, 0x442434, 0.18 * (1.4 + d).clamp(0., 1.));
                         return mix(base, edge, 0.5 - d);

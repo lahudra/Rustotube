@@ -1,96 +1,116 @@
-//! Only explicit, validated bookmarks are persisted. Never import history.
 use super::*;
-use std::{fs, path::PathBuf};
 const MAX: usize = 5;
-fn file() -> Option<PathBuf> {
-    Some(
-        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-            .join("Rustotube")
-            .join("pins.json"),
-    )
+const FILE: &str = "pins.json";
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct Pin {
+    pub title: String,
+    pub url: String,
 }
-pub(super) fn load() -> Vec<String> {
-    let Some(path) = file().filter(|p| p.metadata().is_ok_and(|m| m.len() < 65536)) else {
+fn parse(title: &str, raw: &str) -> Option<Pin> {
+    let mut query = false;
+    let address = net::destination(raw, net::Provider::Lite, &mut query).ok()?;
+    if query {
+        return None;
+    }
+    let url = net::web(&address, None).ok()?;
+    let host = url.host_str()?.trim_start_matches("www.");
+    let title = match title.trim() {
+        "" if host == "youtube.com" => "YouTube",
+        "" => host,
+        t => t,
+    };
+    Some(Pin {
+        title: title.chars().filter(|c| !c.is_control()).take(60).collect(),
+        url: url.into(),
+    })
+}
+fn decode(bytes: &[u8]) -> Vec<Pin> {
+    // Also read the original 0.14 array of URL strings.
+    let Ok(entries) = serde_json::from_slice::<Vec<serde_json::Value>>(bytes) else {
         return vec![];
     };
-    let saved: Vec<String> = fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-    saved
-        .iter()
-        .filter_map(|s| net::web(s, None).ok().map(Into::into))
+    entries
+        .into_iter()
+        .filter_map(|v| {
+            parse(
+                v["title"].as_str().unwrap_or_default(),
+                v.as_str().or_else(|| v["url"].as_str())?,
+            )
+        })
         .take(MAX)
         .collect()
 }
-fn save(pins: &[String]) -> std::io::Result<()> {
-    use std::io::Write;
-    let path = file().ok_or_else(|| std::io::Error::other("No profile directory"))?;
-    let dir = path.parent().unwrap();
-    fs::create_dir_all(dir)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    tmp.write_all(&serde_json::to_vec(pins)?)?;
-    tmp.persist(path)?;
-    Ok(())
+pub(super) fn load() -> Vec<Pin> {
+    store::path(FILE)
+        .and_then(std::fs::File::open)
+        .and_then(|f| store::bounded(f, 65536))
+        .map(|b| decode(&b))
+        .unwrap_or_default()
 }
 impl Browser {
-    fn pin_dialog(&self, msg: &str, style: u32) -> bool {
-        unsafe {
-            MessageBoxW(
-                self.hwnd,
-                wide(msg).as_ptr(),
-                w!("Rustotube · Ярлыки"),
-                style,
-            ) == IDYES
-        }
-    }
-    fn store_pins(&mut self, pins: Vec<String>) {
-        if save(&pins).is_ok() {
+    fn store_pins(&mut self, pins: Vec<Pin>) {
+        if serde_json::to_vec(&pins).is_ok_and(|data| store::write(FILE, &data).is_ok()) {
             self.pins = pins;
             self.redraw()
         } else {
-            self.pin_dialog("Не удалось сохранить ярлыки.", MB_ICONERROR);
-        }
-    }
-    fn add_pin(&mut self, s: &str) {
-        if self.pins.len() >= MAX {
-            self.pin_dialog(
-                "Уже пять ярлыков. Чтобы удалить один, нажмите его правой кнопкой.",
-                MB_ICONINFORMATION,
-            );
-            return;
-        }
-        let Ok(url) = net::web(s, None) else {
-            self.pin_dialog("Откройте сайт и нажмите Ctrl+D.", MB_ICONINFORMATION);
-            return;
-        };
-        if self.pins.iter().any(|v| v == url.as_str()) {
-            self.pin_dialog("Этот адрес уже закреплён.", MB_ICONINFORMATION);
-            return;
-        }
-        if self.pin_dialog(
-            &format!("Добавить на стартовую страницу?\n\n{url}"),
-            MB_YESNO | MB_ICONQUESTION,
-        ) {
-            let mut pins = self.pins.clone();
-            pins.push(url.into());
-            self.store_pins(pins)
+            self.alert("Не удалось сохранить ярлыки.")
         }
     }
     pub(super) fn pin_current(&mut self) {
-        if self.home() {
-            self.pin_click(self.pins.len())
-        } else {
-            let dest = self.url().to_owned();
-            self.add_pin(&dest)
+        if self.incognito() {
+            return;
         }
+        if self.pins.len() >= MAX {
+            self.alert("Уже пять ярлыков. Нажмите правой кнопкой на ярлык, чтобы его убрать.");
+            return;
+        }
+        let addr = if self.home() {
+            read_text(self.search)
+        } else {
+            self.url().to_string()
+        };
+        let title = if self.home() {
+            String::new()
+        } else {
+            self.titles[self.active].chars().take(60).collect()
+        };
+        let mut d = dialog::Dialog {
+            dark: self.dark(),
+            fields: vec![title, addr],
+            rows: vec![],
+            selected: 0,
+        };
+        while d.run(self.hwnd, 101) == IDOK {
+            let Some(pin) = parse(&d.fields[0], &d.fields[1]) else {
+                self.alert("Укажите адрес HTTP или HTTPS, например example.org.");
+                continue;
+            };
+            if self.pins.iter().any(|v| v.url == pin.url) {
+                self.alert("Этот сайт уже закреплён.");
+                continue;
+            }
+            let mut pins = self.pins.clone();
+            pins.push(pin);
+            self.store_pins(pins);
+            break;
+        }
+        if self.loading {
+            self.ready()
+        }
+        self.photo_ready();
+        self.redraw();
     }
     pub(super) fn unpin(&mut self, i: usize) {
-        if let Some(url) = self.pins.get(i)
-            && self.pin_dialog(
-                &format!("Убрать ярлык?\n\n{url}"),
-                MB_YESNO | MB_ICONQUESTION,
-            )
+        if !self.incognito()
+            && let Some(pin) = self.pins.get(i)
+            && unsafe {
+                MessageBoxW(
+                    self.hwnd,
+                    wide(&format!("Убрать ярлык «{}»?", pin.title)).as_ptr(),
+                    w!("Rustotube"),
+                    MB_YESNO | MB_ICONQUESTION,
+                )
+            } == IDYES
         {
             let mut pins = self.pins.clone();
             pins.remove(i);
@@ -98,56 +118,18 @@ impl Browser {
         }
     }
     pub(super) fn pin_click(&mut self, i: usize) {
-        if let Some(url) = self.pins.get(i) {
-            self.visit(url.clone());
-            return;
-        }
-        let picked = unsafe {
-            let m = CreatePopupMenu();
-            if m.is_null() {
-                return;
-            }
-            AppendMenuW(m, MF_STRING, 1, w!("YouTube"));
-            AppendMenuW(m, MF_STRING, 2, w!("Википедия"));
-            AppendMenuW(m, MF_STRING, 3, w!("Адрес из строки поиска…"));
-            AppendMenuW(m, MF_STRING, 4, w!("Как добавить другой сайт?"));
-            let r = self.screen.pin_area(i, self.pins.len());
-            let mut pt = POINT {
-                x: (r.left + r.right) / 2,
-                y: r.bottom,
-            };
-            ClientToScreen(self.hwnd, &mut pt);
-            let id = TrackPopupMenu(
-                m,
-                TPM_CENTERALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
-                pt.x,
-                pt.y,
-                0,
-                self.hwnd,
-                null(),
-            );
-            DestroyMenu(m);
-            id
-        };
-        match picked {
-            1 => self.add_pin("https://www.youtube.com/"),
-            2 => self.add_pin("https://ru.wikipedia.org/"),
-            3 => {
-                let q = read_text(self.search);
-                if q.trim().is_empty() || !q.contains('.') || q.contains(char::is_whitespace) {
-                    self.pin_dialog(
-                        "Введите адрес сайта в поле поиска, затем снова нажмите «Добавить».",
-                        MB_ICONINFORMATION,
-                    );
-                    self.act(Action::Search)
-                } else if let Ok(url) = net::address(&q) {
-                    self.add_pin(&url)
-                }
-            }
-            4 => {
-                self.pin_dialog("Откройте любой сайт и нажмите Ctrl+D. Чтобы убрать ярлык, нажмите его правой кнопкой мыши.",MB_ICONINFORMATION);
-            }
-            _ => {}
+        if let Some(pin) = self.pins.get(i) {
+            self.navigate(&pin.url.clone());
+        } else {
+            self.pin_current()
         }
     }
+}
+#[test]
+fn legacy_and_named_pins() {
+    let list=decode(br#"["https://www.youtube.com/",{"title":"Example","url":"example.org"},"javascript:alert(1)","a query"]"#);
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].title, "YouTube");
+    assert_eq!(list[1].title, "Example");
+    assert_eq!(list[1].url, "https://example.org/");
 }

@@ -1,3 +1,5 @@
+mod dialog;
+mod vault;
 use crate::engine::Check;
 mod challenge;
 mod chrome;
@@ -9,7 +11,9 @@ mod motion;
 mod photos;
 mod pins;
 mod player;
+mod search;
 mod showcase;
+mod store;
 mod tabs;
 mod theme;
 use crate::media;
@@ -123,6 +127,9 @@ struct Browser {
     playback_error: Option<String>,
     modes: modes::Modes,
     rail: youtube::Rail,
+    normal_rail: Option<youtube::Rail>,
+    provider: net::Provider,
+    suggestions: search::Suggestions,
     player: Option<media::Player>,
     tabs: Vec<Tab>,
     titles: Vec<String>,
@@ -131,7 +138,7 @@ struct Browser {
     glass: Option<Glass>,
     theme: theme::Theme,
     system_dark: bool,
-    pins: Vec<String>,
+    pins: Vec<pins::Pin>,
     address: HWND,
     search: HWND,
     screen: Screen,
@@ -236,7 +243,7 @@ impl Browser {
             ShowWindow(search, SW_HIDE);
         }
         let video = Self::surface(hwnd);
-        cue(search, "Поиск в DuckDuckGo или адрес сайта");
+
         let mut b = Self {
             hwnd,
             video,
@@ -245,6 +252,9 @@ impl Browser {
             playback_error: None,
             modes: Default::default(),
             rail: Default::default(),
+            normal_rail: None,
+            provider: search::load_provider(),
+            suggestions: Default::default(),
             player: None,
             tabs: vec![Tab::default()],
             titles: vec!["Стартовая страница".into()],
@@ -286,6 +296,7 @@ impl Browser {
             matched: None,
         };
         b.resize();
+        b.search_hint();
         b.sync_address();
         b
     }
@@ -577,7 +588,8 @@ impl Browser {
                             .is_some_and(|name| {
                                 matches!(
                                     name,
-                                    "reCAPTCHA"
+                                    "Google"
+                                        | "reCAPTCHA"
                                         | "hCaptcha"
                                         | "Cloudflare Turnstile"
                                         | "Cloudflare"
@@ -649,6 +661,10 @@ impl Browser {
         self.open(same)
     }
     fn open(&mut self, jump: bool) {
+        self.suggestions = Default::default();
+        if !jump {
+            set_text(self.search, "");
+        }
         self.finish_volume();
         self.finish_seek(false);
         self.close_challenge();
@@ -727,7 +743,7 @@ impl Browser {
             self.glass = Some(Glass::new(self.dark()));
             self.titles[self.active] = "Стартовая страница".into();
             set_text(self.hwnd, "Rustotube");
-            cue(self.search, "Поиск в DuckDuckGo или адрес сайта");
+            self.search_hint();
             set_text(self.search, "");
             self.position_search();
         } else if self.url().split('#').next() == Some(GUIDE) {
@@ -755,9 +771,23 @@ impl Browser {
         self.redraw();
     }
     fn navigate(&mut self, s: &str) {
-        match net::address(s) {
+        let mut query = false;
+        let result = net::destination(s, self.engine(), &mut query);
+        if query && result.is_ok() {
+            self.remember_query(s);
+        }
+        self.suggestions = Default::default();
+        match result {
             Ok(url) if self.challenge.as_ref().is_some_and(|v| v.navigate(&url)) => {}
-            Ok(url) => self.visit(url),
+            Ok(url) => {
+                let account = challenge::account_target(&url);
+                if let Some((url, purpose)) = account {
+                    self.close_challenge();
+                    self.start_view(url, purpose);
+                } else {
+                    self.visit(url);
+                }
+            }
             Err(err) => unsafe {
                 MessageBoxW(
                     self.hwnd,
@@ -837,7 +867,7 @@ impl Browser {
             return hit;
         }
         if y < s.bar() || self.home() && self.challenge.is_none() {
-            if self.home() && y >= s.bar() {
+            if self.home() && !self.incognito() && !self.pins_obscured() && y >= s.bar() {
                 for i in 0..=self.pins.len() {
                     if inside(s.pin_area(i, self.pins.len()), x, y) {
                         return Action::Quick(i);
@@ -883,8 +913,10 @@ impl Browser {
             }
             return Action::None;
         }
-        if self.challenge.is_some() {
-            return if inside(challenge::resume_button(s), x, y) {
+        if let Some(v) = &self.challenge {
+            return if v.durable() && inside(challenge::password_button(s), x, y) {
+                Action::Passwords
+            } else if inside(challenge::resume_button(s), x, y) {
                 Action::ResumeView
             } else if inside(challenge::close_button(s), x, y) {
                 Action::Challenge
@@ -991,6 +1023,7 @@ impl Browser {
                         self.dirty(rect(s.w - s.px(84), 0, s.px(84), s.px(54)))
                     }
                     Action::Challenge
+                    | Action::Passwords
                     | Action::SignIn
                     | Action::OfficialVideo
                     | Action::ResumeView
@@ -1108,6 +1141,7 @@ impl Browser {
             },
             Action::Theme => self.show_themes(),
             Action::Mail => self.account(true),
+            Action::Passwords => self.passwords(),
             Action::SignIn => self.account(false),
             Action::OfficialVideo => self.official_video(),
             Action::ResumeView if self.embedded() => self.toggle_full(),
@@ -1145,7 +1179,7 @@ impl Browser {
             Action::Submit if self.video_search() => {
                 let q = read_text(self.search);
                 if !q.trim().is_empty() {
-                    self.navigate(&crate::engine::youtube::search(q.trim()));
+                    self.navigate(&format!("yt {}", q.trim()));
                 }
             }
             Action::Submit if self.duck() => {
@@ -1153,6 +1187,7 @@ impl Browser {
                 if !q.trim().is_empty()
                     && let Some(f) = self.page.as_ref().and_then(|d| d.filters.as_ref())
                 {
+                    self.remember_query(&q);
                     self.visit(f.target(&q, None));
                 }
             }
@@ -1172,7 +1207,9 @@ impl Browser {
                     && !value.trim().is_empty()
                 {
                     u.query_pairs_mut().append_pair(&form.name, value.trim());
-                    self.navigate(u.as_str())
+                    if let Ok(url) = net::web(u.as_str(), None) {
+                        self.visit(url.into())
+                    }
                 }
             }
             Action::Submit => self.navigate(&read_text(self.search)),
@@ -1260,9 +1297,24 @@ impl Browser {
                 );
             };
             if self.challenge.is_none() && self.url().starts_with("https://") {
-                add(17, "Открыть с профилем сайта");
+                add(
+                    17,
+                    if self.incognito() {
+                        "Открыть во временной панели"
+                    } else {
+                        "Открыть с профилем сайта"
+                    },
+                );
             }
-            add(16, "Добавить на стартовую страницу…\tCtrl+D");
+            if !self.incognito() {
+                add(16, "Добавить на стартовую страницу…\tCtrl+D");
+            }
+            add(18, "Новая вкладка инкогнито\tCtrl+Shift+P");
+            if !self.incognito() {
+                add(21, "Пароли · Импорт и экспорт CSV…");
+                add(20, "Очистить историю поиска…");
+            }
+            add(19, &format!("Поиск · {}…", self.engine().label()));
             add(8, "Новая вкладка\tCtrl+T");
             add(9, "Закрыть вкладку\tCtrl+W");
             add(10, "Открыть аудио или видео…\tCtrl+O");
@@ -1336,6 +1388,10 @@ impl Browser {
             self.photo_ready();
             match id {
                 17 => self.open_profile(),
+                18 => self.add_tab(true),
+                19 => self.pick_engine(false),
+                20 => self.clear_queries(),
+                21 => self.passwords(),
                 30..=32 => self.choose_theme(id as usize),
                 16 => self.pin_current(),
                 14 => {
@@ -1490,6 +1546,10 @@ impl Browser {
             playing: self.player.as_ref().map(|p| p.tab),
             motion: &self.motion,
             pins: &self.pins,
+            tabs: &self.tabs,
+            engine: self.engine(),
+            show_history: self.pins_obscured(),
+            home,
             hover: self.hover,
             focus: if self.address == f {
                 Action::Address
@@ -1562,8 +1622,43 @@ impl Browser {
                     },
                 );
                 c.text(resume, view.action(), p(14), MEDIUM, WHITE);
+                let left = if view.durable() {
+                    let key = challenge::password_button(s);
+                    c.rounded(
+                        key,
+                        p(14),
+                        if self.hover == Action::Passwords {
+                            ACCENT
+                        } else if dark {
+                            0x323b4a
+                        } else {
+                            0xd8e6f8
+                        },
+                    );
+                    let color = if dark || self.hover == Action::Passwords {
+                        WHITE
+                    } else {
+                        INK
+                    };
+                    c.icon(
+                        rect(key.left + p(5), key.top, p(29), p(34)),
+                        "\u{e8d7}",
+                        p(15),
+                        color,
+                    );
+                    c.left(
+                        rect(key.left + p(36), key.top, p(67), p(34)),
+                        "Пароли",
+                        p(14),
+                        MEDIUM,
+                        color,
+                    );
+                    key.right + p(10)
+                } else {
+                    p(12)
+                };
                 c.text(
-                    rect(p(12), s.bar(), resume.left - p(22), p(46)),
+                    rect(left, s.bar(), resume.left - left - p(10), p(46)),
                     &view.label(),
                     p(14),
                     MEDIUM,
@@ -1868,7 +1963,11 @@ impl Browser {
                         );
                         c.text(
                             button,
-                            &format!("{provider}  ·  Открыть проверку  →"),
+                            &if provider == "Google" {
+                                "Google  ·  Показать результаты  →".to_owned()
+                            } else {
+                                format!("{provider}  ·  Открыть проверку  →")
+                            },
                             p(15),
                             MEDIUM,
                             WHITE,
@@ -1895,6 +1994,7 @@ impl Browser {
                 }
             };
             content(c);
+            self.draw_suggestions(c);
             if self.modes.mini
                 && let Some(pl) = &self.player
             {

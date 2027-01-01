@@ -62,6 +62,9 @@ impl Browser {
         }
         let f = unsafe { GetFocus() };
         let editing = f == self.search || f == self.address;
+        if editing && self.suggestion_key(k) {
+            return true;
+        }
         let ctrl = down(VK_CONTROL);
         let alt = down(VK_MENU);
         if self.screen.full && (ctrl || alt || matches!(k, VK_F6 | VK_TAB)) {
@@ -81,6 +84,7 @@ impl Browser {
         } else if ctrl {
             match k {
                 VK_D => self.pin_current(),
+                VK_P | VK_N if down(VK_SHIFT) => self.add_tab(true),
                 VK_T => self.new_tab(),
                 VK_W => self.close_tab(self.active),
                 VK_O => self.select_file(),
@@ -242,6 +246,9 @@ impl Browser {
                         ShowWindow(self.search, SW_HIDE);
                     }
                 }
+                if matches!(n, EN_CHANGE | EN_SETFOCUS | EN_KILLFOCUS) {
+                    self.sync_suggestions();
+                }
                 if n == EN_SETFOCUS || n == EN_KILLFOCUS {
                     self.redraw()
                 } else if n == EN_CHANGE {
@@ -269,12 +276,19 @@ impl Browser {
                 }
             }
             WM_LBUTTONDOWN => {
+                if self.suggestion_click(x, y) {
+                    return Some(0);
+                }
                 self.restore_pointer();
                 self.motion.cancel();
                 let mut a = self.hit(x, y);
                 if matches!(
                     a,
-                    Action::Challenge | Action::ResumeView | Action::SignIn | Action::OfficialVideo
+                    Action::Challenge
+                        | Action::Passwords
+                        | Action::ResumeView
+                        | Action::SignIn
+                        | Action::OfficialVideo
                 ) {
                     self.act(a);
                     return Some(0);
@@ -627,7 +641,13 @@ pub fn run() {
                 continue;
             }
             if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
-                && app(|a| a.key(msg.wParam as u16)) == Some(true)
+                && app(|a| {
+                    let result = a.key(msg.wParam as u16);
+                    if result {
+                        a.sync_suggestions();
+                    }
+                    result
+                }) == Some(true)
             {
                 continue;
             }
@@ -640,6 +660,9 @@ pub fn run() {
             }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
+            if matches!(msg.message, WM_KEYDOWN | WM_LBUTTONDOWN | WM_LBUTTONUP) {
+                app(|b| b.sync_suggestions());
+            }
         }
         APP.with(|v| v.take());
         challenge::finish();
@@ -681,7 +704,12 @@ pub(super) fn overlay(parent: HWND) -> HWND {
             null(),
         );
         if !child.is_null()
-            && SetLayeredWindowAttributes(child, rgb(player::OVERLAY_KEY), 255, LWA_COLORKEY) == 0
+            && SetLayeredWindowAttributes(
+                child,
+                rgb(player::OVERLAY_KEY),
+                218,
+                LWA_COLORKEY | LWA_ALPHA,
+            ) == 0
         {
             DestroyWindow(child);
             return null_mut();

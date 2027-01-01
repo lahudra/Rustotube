@@ -8,15 +8,30 @@ pub struct Tab {
     index: usize,
     zoom: i32,
     pub stopped: bool,
+    pub private: bool,
+    rail: Option<youtube::Rail>,
+    pub engine: Option<net::Provider>,
 }
 impl Browser {
+    pub fn incognito(&self) -> bool {
+        self.tabs[self.active].private
+    }
+    fn park_private(&mut self) {
+        if self.incognito() {
+            let private =
+                std::mem::replace(&mut self.rail, self.normal_rail.take().unwrap_or_default());
+            self.tabs[self.active].rail = Some(private);
+        }
+    }
     fn save_tab(&mut self) {
+        self.park_private();
         self.history[self.index].scroll = self.scroll;
-        self.tabs[self.active] = Tab {
+        let tab = &mut self.tabs[self.active];
+        *tab = Tab {
             visits: std::mem::take(&mut self.history),
             index: self.index,
             zoom: self.zoom,
-            stopped: self.tabs[self.active].stopped,
+            ..std::mem::take(tab)
         };
     }
     fn activate(&mut self, i: usize) {
@@ -29,6 +44,14 @@ impl Browser {
         self.page = None;
         self.resize();
         self.tabs[i].stopped = tab.stopped;
+        self.tabs[i].private = tab.private;
+        self.tabs[i].engine = tab.engine;
+        if tab.private {
+            self.normal_rail = Some(std::mem::replace(
+                &mut self.rail,
+                tab.rail.unwrap_or_default(),
+            ));
+        }
         self.open(false)
     }
     pub fn switch_tab(&mut self, i: usize) {
@@ -38,6 +61,9 @@ impl Browser {
         }
     }
     pub fn new_tab(&mut self) {
+        self.add_tab(false)
+    }
+    pub fn add_tab(&mut self, private: bool) {
         if self.tabs.len() >= MAX_TABS {
             unsafe {
                 MessageBoxW(
@@ -58,6 +84,9 @@ impl Browser {
             index: 0,
             zoom: 100,
             stopped: false,
+            private,
+            rail: None,
+            engine: None,
         });
         self.titles.push("Стартовая страница".into());
         self.activate(self.tabs.len() - 1);
@@ -77,6 +106,9 @@ impl Browser {
             && p.tab > i
         {
             p.tab -= 1
+        }
+        if i == self.active {
+            self.park_private()
         }
         self.tabs.remove(i);
         self.titles.remove(i);

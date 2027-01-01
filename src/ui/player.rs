@@ -302,7 +302,9 @@ impl Browser {
             unsafe {
                 ReleaseCapture();
             }
-            p.save_volume();
+            if !self.tabs[p.tab].private {
+                p.save_volume();
+            }
             self.reveal_controls();
             self.redraw_overlay();
             self.redraw();
@@ -388,7 +390,7 @@ pub fn draw(c: &mut Canvas, s: Screen, player: &Player, title: &str, hover: Acti
             );
         }
     }
-    let dark = OVERLAY_KEY;
+    let dark = 0x12151b;
     let selected = 0xf5f5f6;
     let accent = 0xff0033;
     c.fill(rect(0, top, w, h - top), dark);
@@ -651,7 +653,9 @@ impl Browser {
             return;
         };
         if old.adjusting {
-            old.save_volume();
+            if !self.tabs[old.tab].private {
+                old.save_volume();
+            }
             unsafe {
                 ReleaseCapture();
             }

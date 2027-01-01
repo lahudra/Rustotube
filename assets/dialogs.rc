@@ -1,0 +1,44 @@
+// Dialog units. DS_CENTER | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU.
+101 DIALOGEX 0, 0, 290, 154
+STYLE 0x80C80880
+CAPTION "Новый ярлык"
+FONT 10, "Segoe UI"
+BEGIN
+    LTEXT "Название", -1, 16, 12, 254, 12
+    EDITTEXT 201, 16, 26, 258, 15, 0x00810080
+    LTEXT "Адрес сайта", -1, 16, 53, 254, 12
+    EDITTEXT 202, 16, 67, 258, 15, 0x00810080
+    LTEXT "Например: youtube.com или https://example.org", -1, 16, 90, 258, 20
+    CONTROL "Отмена", 2, "Button", 0x5001000B, 130, 118, 66, 22
+    CONTROL "Добавить", 1, "Button", 0x5001000B, 202, 118, 72, 22
+END
+102 DIALOGEX 0, 0, 290, 191
+STYLE 0x80C80880
+CAPTION "Сохранить пароль · Rustotube"
+FONT 10, "Segoe UI"
+BEGIN
+    LTEXT "Сайт (HTTPS)", -1, 16, 12, 254, 12
+    EDITTEXT 201, 16, 26, 258, 15, 0x00810080
+    LTEXT "Логин", -1, 16, 52, 254, 12
+    EDITTEXT 202, 16, 66, 258, 15, 0x00810080
+    LTEXT "Пароль", -1, 16, 92, 254, 12
+    EDITTEXT 203, 16, 106, 258, 15, 0x008100A0
+    LTEXT "Только на этом устройстве · Защита Windows", -1, 16, 129, 258, 16
+    CONTROL "Не сохранять", 2, "Button", 0x5001000B, 106, 154, 88, 22
+    CONTROL "Сохранить", 1, "Button", 0x5001000B, 200, 154, 74, 22
+END
+103 DIALOGEX 0, 0, 358, 248
+STYLE 0x80C80880
+CAPTION "Пароли · Rustotube"
+FONT 10, "Segoe UI"
+BEGIN
+    LTEXT "Личные записи на этом устройстве", -1, 15, 11, 328, 12
+    LISTBOX 210, 15, 29, 328, 102, 0x50A10101
+    CONTROL "Добавить", 220, "Button", 0x5001000B, 15, 137, 76, 21
+    CONTROL "Показать", 221, "Button", 0x5001000B, 188, 137, 76, 21
+    CONTROL "Удалить", 222, "Button", 0x5001000B, 269, 137, 74, 21
+    LTEXT "В панелях входа сохранение предлагает сама платформа. Эти пароли хранятся отдельно и не включаются в CSV.", -1, 15, 172, 328, 30
+    CONTROL "Импорт CSV", 223, "Button", 0x5001000B, 15, 212, 82, 21
+    CONTROL "Экспорт CSV", 224, "Button", 0x5001000B, 102, 212, 82, 21
+    CONTROL "Готово", 2, "Button", 0x5001000B, 269, 212, 74, 21
+END

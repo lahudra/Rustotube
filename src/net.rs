@@ -108,7 +108,36 @@ fn search_destination_is_validated_and_decoded_once() {
     assert_eq!(resolve(base, other).as_deref(), Some(other));
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Provider {
+    Google,
+    Duck,
+    #[default]
+    Lite,
+}
+impl Provider {
+    pub const ALL: [Self; 3] = [Self::Google, Self::Duck, Self::Lite];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Google => "Google",
+            Self::Duck => "DuckDuckGo",
+            Self::Lite => "DuckDuckGo Lite",
+        }
+    }
+    fn endpoint(self) -> &'static str {
+        match self {
+            Self::Google => "https://www.google.com/search",
+            Self::Duck => "https://html.duckduckgo.com/html/",
+            Self::Lite => "https://lite.duckduckgo.com/lite/",
+        }
+    }
+}
+#[cfg(test)]
 pub fn address(input: &str) -> Result<String> {
+    destination(input, Provider::Lite, &mut false)
+}
+pub fn destination(input: &str, provider: Provider, query: &mut bool) -> Result<String> {
+    *query = false;
     let s = input.trim();
     if s.len() > MAX_URL || s.chars().any(char::is_control) {
         return Err(INVALID.into());
@@ -124,6 +153,7 @@ pub fn address(input: &str) -> Result<String> {
         .or_else(|| s.strip_prefix("ютуб "))
         .or_else(|| s.strip_prefix("youtube "))
     {
+        *query = true;
         return web(&crate::engine::youtube::search(q.trim()), None).map(Into::into);
     }
     let host = s.split(['/', '?', '#']).next().unwrap_or_default();
@@ -152,7 +182,8 @@ pub fn address(input: &str) -> Result<String> {
             .map(Into::into)
             .ok_or_else(|| INVALID.into());
     }
-    let mut search = Url::parse("https://lite.duckduckgo.com/lite/").unwrap();
+    *query = true;
+    let mut search = Url::parse(provider.endpoint()).unwrap();
     search.query_pairs_mut().append_pair("q", s);
     web(search.as_str(), None).map(Into::into)
 }
@@ -720,6 +751,14 @@ fn display(
     let source = std::str::from_utf8(&body)
         .map_err(|_| "Поддерживается только кодировка UTF-8.")?
         .trim_start_matches('\u{feff}');
+    if !plain && google_shell(url, source) {
+        let mut doc = Document::message(
+            "Поиск Google",
+            "Сервер запросил JavaScript. Откройте результаты во временной панели или выберите DuckDuckGo Lite в адресной строке.",
+        );
+        doc.widget = Some("Google".into());
+        return Ok((url.to_string(), Resource::page(doc, None)));
+    }
     let widget = if plain {
         None
     } else {
@@ -833,6 +872,23 @@ fn display(
         doc.title = format!("HTTP {status} · {}", doc.title)
     }
     Ok((url.to_string(), Resource::page(doc, program)))
+}
+fn google_shell(url: &Url, html: &str) -> bool {
+    url.origin().ascii_serialization() == "https://www.google.com"
+        && url.path() == "/search"
+        && url.query_pairs().any(|(k, _)| k == "q")
+        && html.contains("/httpservice/retry/enablejs")
+}
+#[test]
+fn search_panel_requires_google_and_js_interstitial() {
+    let shell = "/httpservice/retry/enablejs";
+    let target = Url::parse("https://www.google.com/search?q=rust").unwrap();
+    assert!(google_shell(&target, shell));
+    assert!(!google_shell(&target, "results"));
+    assert!(!google_shell(
+        &Url::parse("https://www.google.com.example.org/search?q=rust").unwrap(),
+        shell
+    ));
 }
 impl Resource {
     fn page(doc: Document, program: Option<Box<Program>>) -> Self {

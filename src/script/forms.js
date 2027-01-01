@@ -95,7 +95,7 @@
   }
   function available(el) {
     for (let p = el; p; p = p.parentElement)
-      if (p.hidden || /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b/i.test(p.attrs.style || ''))
+      if (p.hidden || p.attrs['aria-hidden'] === 'true' || /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b/i.test(p.attrs.style || ''))
         return false;
     return !['hidden', 'password', 'file'].includes(el.type);
   }
@@ -105,13 +105,16 @@
       .filter(available)
       .slice(0, 160);
   }
+  function agentName(e) {
+    const labelled = (e.attrs['aria-labelledby'] || '').split(/\s+/).slice(0, 4)
+      .map((id) => id && doc.getElementById(id)?.textContent).filter(Boolean).join(' ');
+    return (labelled || e.attrs['aria-label'] || e.closest('label')?.textContent ||
+        (e.id && e.labels[0]?.textContent) ||
+        ((e.localName === 'button' || e.attrs.role === 'button') && e.textContent) ||
+        e.placeholder || e.title || e.id || '').trim().replace(/\s+/g, ' ').slice(0, 90);
+  }
   function info(e) {
-    const label =
-      e.attrs['aria-label'] ||
-      e.placeholder ||
-      e.title ||
-      (e.localName === 'button' ? e.textContent : e.closest('label')?.textContent) ||
-      e.id;
+    const label = agentName(e);
     return [
       e.localName,
       e.type,
@@ -131,10 +134,81 @@
         : null,
     ];
   }
-  function interact(cmd) {
-    const el = controls()[cmd.index];
-    if (!el || el.disabled || el.closest('fieldset[disabled]')) {
+  let extracted;
+  function extract(cmd) {
+    // Do not expose input values, hidden descendants, raw attributes or executable content.
+    const visible = (node) => available(node) && !node.closest('script,style,template,noscript,textarea,input,[aria-hidden=true]');
+    const rows = [];
+    let total = 0;
+    for (const node of body.querySelectorAll(cmd.css)) {
+      if (!visible(node)) continue;
+      if (total++ < cmd.from || rows.length >= cmd.limit) continue;
+      let text = '';
+      const collect = (el) => {
+        for (const child of el.childNodes) {
+          if (text.length >= 320) break;
+          if (child.nodeType === 3) text += ' ' + child.data.slice(0,320);
+          else if (child.nodeType === 1 && visible(child)) collect(child);
+        }
+      };
+      collect(node);
+      rows.push([node.localName, text.trim().replace(/\s+/g,' ').slice(0,320)]);
+    }
+    extracted = {total, rows};
+  }
+  function agentAction(cmd) {
+    extracted = undefined;
+    try {
+      if (cmd.op === 'query') return extract(cmd);
+      if (cmd.op !== 'run') return interact(cmd);
+      // Bind batch refs once. Removing a control must never retarget its index.
+      const initial = controls();
+      for (let i = 0; i < cmd.steps.length; i++) {
+        interact(cmd.steps[i], initial);
+        if (failure) { failure = `step ${i+1}: ${failure}`; break; }
+        if (proposal) break;
+      }
+    } catch { failure = 'Invalid selector or DOM action'; }
+  }
+  function interact(cmd, initial) {
+    let candidates = controls();
+    if (cmd.css || cmd.label) {
+      candidates = candidates.filter((e) => cmd.css ? e.matches(cmd.css) :
+        [agentName(e), e.name].some((s) => s.toLowerCase() === cmd.label.toLowerCase()));
+      if (candidates.length !== 1) {
+        failure = candidates.length ? 'Ambiguous control' : 'Control not found';
+        return;
+      }
+    }
+    const el = initial && cmd.index !== undefined ? initial[cmd.index] : candidates[cmd.index ?? 0];
+    if (!el || !candidates.includes(el) || el.disabled || el.closest('fieldset[disabled]')) {
       failure = 'Unavailable control';
+      return;
+    }
+    if (cmd.op === 'focus') return el.focus();
+    if (cmd.op === 'hover') {
+      for (const type of ['mouseover','mouseenter','mousemove'])
+        el.dispatchEvent(new MouseEvent(type, { bubbles: type !== 'mouseenter' }));
+      return;
+    }
+    if (cmd.op === 'check' || cmd.op === 'uncheck') {
+      const want = cmd.op === 'check';
+      if (el.type !== 'checkbox' && !(want && el.type === 'radio')) { failure = 'Not checkable'; return; }
+      if (el.checked !== want) el.click();
+      if (el.checked !== want) failure = 'Check cancelled';
+      return;
+    }
+    if (cmd.op === 'press') {
+      el.focus();
+      const key = cmd.value === 'Space' ? ' ' : cmd.value;
+      const fire = type => el.dispatchEvent(Object.assign(new Event(type, {bubbles:true,cancelable:true}), {key,code:cmd.value}));
+      if (fire('keydown')) {
+        if (key === 'Enter') {
+          if (el.localName === 'button' || ['button','submit','reset'].includes(el.type)) el.click();
+          else if (el.localName === 'input' && el.form) submit(el.form,null);
+        } else if (key === ' ' && (el.localName === 'button' || ['checkbox','radio','button'].includes(el.type))) el.click();
+      }
+      fire('keyup');
       return;
     }
     if (cmd.op === 'click') {
@@ -146,7 +220,7 @@
       return;
     }
     if (
-      el.readOnly ||
+      cmd.op !== 'fill' || el.readOnly ||
       !['textarea', 'input', 'select'].includes(el.localName) ||
       ['checkbox', 'radio', 'submit', 'reset', 'button', 'image'].includes(el.type)
     ) {

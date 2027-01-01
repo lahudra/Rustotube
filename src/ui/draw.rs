@@ -110,7 +110,11 @@ fn face(px: i32, flags: u8) -> HFONT {
             DEFAULT_CHARSET as _,
             0,
             0,
-            CLEARTYPE_QUALITY as _,
+            if flags & ICON != 0 {
+                ANTIALIASED_QUALITY
+            } else {
+                CLEARTYPE_QUALITY
+            } as _,
             0,
             family,
         )
@@ -147,6 +151,13 @@ pub struct Canvas<'a> {
     pub scale: i32,
 }
 impl<'a> Canvas<'a> {
+    pub(super) fn from_dc(dc: HDC, fonts: &'a mut Fonts) -> Self {
+        Self {
+            dc,
+            fonts,
+            scale: 100,
+        }
+    }
     pub fn measure<R>(
         hwnd: HWND,
         fonts: &'a mut Fonts,
@@ -223,12 +234,105 @@ impl<'a> Canvas<'a> {
             RestoreDC(self.dc, state);
         }
     }
+    // Rasterize only small UI paths, never a window-sized supersampling buffer.
+    // A top-down DIB accepts premultiplied BGRA directly (red/blue swapped below).
+    fn path(&self, r: RECT, color: u32, b: tiny_skia::PathBuilder) -> bool {
+        use tiny_skia::*;
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        if w <= 0 || h <= 0 || w.saturating_mul(h) > 98304 {
+            return false;
+        }
+        let Some(path) = b.finish() else { return false };
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        unsafe {
+            if RectVisible(self.dc, &r) == 0 {
+                return true;
+            }
+            let mut pixels = std::ptr::null_mut();
+            let bm = CreateDIBSection(self.dc, &info, DIB_RGB_COLORS, &mut pixels, null_mut(), 0);
+            if bm.is_null() {
+                return false;
+            }
+            let dc = CreateCompatibleDC(self.dc);
+            let ok = if !dc.is_null() && !pixels.is_null() {
+                let data =
+                    std::slice::from_raw_parts_mut(pixels.cast::<u8>(), (4 * w * h) as usize);
+                data.fill(0);
+                let mut surface = PixmapMut::from_bytes(data, w as u32, h as u32).unwrap();
+                let mut paint = Paint::default();
+                paint.set_color_rgba8(color as u8, (color >> 8) as u8, (color >> 16) as u8, 255);
+                surface.fill_path(
+                    &path,
+                    &paint,
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+                let prev = SelectObject(dc, bm);
+                let result = GdiAlphaBlend(
+                    self.dc,
+                    r.left,
+                    r.top,
+                    w,
+                    h,
+                    dc,
+                    0,
+                    0,
+                    w,
+                    h,
+                    BLENDFUNCTION {
+                        BlendOp: AC_SRC_OVER as u8,
+                        BlendFlags: 0,
+                        SourceConstantAlpha: 255,
+                        AlphaFormat: AC_SRC_ALPHA as u8,
+                    },
+                );
+                SelectObject(dc, prev);
+                result != 0
+            } else {
+                false
+            };
+            DeleteDC(dc);
+            DeleteObject(bm);
+            ok
+        }
+    }
+    fn smooth_rect(&self, r: RECT, rad: i32, color: u32) -> bool {
+        let (w, h) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
+        if w <= 0. || h <= 0. || w * h > 98304. {
+            return false;
+        }
+        let d = (rad as f32).min(w.min(h) * 0.5);
+        let k = d * 0.44771525;
+        let mut b = tiny_skia::PathBuilder::new();
+        b.move_to(d, 0.);
+        b.line_to(w - d, 0.);
+        b.cubic_to(w - k, 0., w, k, w, d);
+        b.line_to(w, h - d);
+        b.cubic_to(w, h - k, w - k, h, w - d, h);
+        b.line_to(d, h);
+        b.cubic_to(k, h, 0., h - k, 0., h - d);
+        b.line_to(0., d);
+        b.cubic_to(0., k, k, 0., d, 0.);
+        b.close();
+        self.path(r, color, b)
+    }
     pub fn rounded(&self, r: RECT, rad: i32, color: u32) {
         unsafe {
             SetDCBrushColor(self.dc, rgb(color));
             if rad == 0 {
                 FillRect(self.dc, &r, GetStockObject(DC_BRUSH));
-            } else {
+            } else if !self.smooth_rect(r, rad, color) {
                 RoundRect(self.dc, r.left, r.top, r.right, r.bottom, 2 * rad, 2 * rad);
             }
         }
@@ -237,6 +341,24 @@ impl<'a> Canvas<'a> {
         self.rounded(r, 0, color)
     }
     pub fn poly(&self, coords: &[(i32, i32)], color: u32) {
+        if let Some(&(x, y)) = coords.first() {
+            let mut r = rect(x, y, 0, 0);
+            for &(x, y) in coords {
+                r.left = r.left.min(x);
+                r.top = r.top.min(y);
+                r.right = r.right.max(x);
+                r.bottom = r.bottom.max(y);
+            }
+            let mut path = tiny_skia::PathBuilder::new();
+            path.move_to((x - r.left) as f32, (y - r.top) as f32);
+            for &(x, y) in &coords[1..] {
+                path.line_to((x - r.left) as f32, (y - r.top) as f32)
+            }
+            path.close();
+            if self.path(r, color, path) {
+                return;
+            }
+        }
         let points: Vec<POINT> = coords.iter().map(|&(x, y)| POINT { x, y }).collect();
         unsafe {
             SetDCBrushColor(self.dc, rgb(color));

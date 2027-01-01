@@ -27,6 +27,7 @@ pub enum Action {
     SignIn,
     OfficialVideo,
     Mail,
+    Passwords,
     Quick(usize),
     Theme,
     Link(u16),
@@ -189,7 +190,7 @@ impl Screen {
                 (Minimize, "\u{e738}"),
                 (Maximize, "\u{e740}"),
             ] {
-                c.icon(self.area(a), icon, p(8), 0x3c3246)
+                c.icon(self.area(a), icon, p(10), 0x3c3246)
             }
         }
         let r = self.area(Address);
@@ -207,19 +208,22 @@ impl Screen {
             },
         );
         c.rounded(inset(r, 1), p(11), tone(WHITE, super::theme::FIELD));
-        let (symbol, col) = if state.find || focused {
-            ("\u{e721}", tone(MUTED, 0xb3bbc7))
-        } else if state.loading {
-            ("\u{e895}", tone(MUTED, 0xb3bbc7))
-        } else if state.private {
-            ("\u{e72e}", tone(ACCENT, 0x81baff))
-        } else if state.local {
-            ("\u{e80f}", tone(MUTED, 0xb3bbc7))
-        } else if state.secure {
-            ("\u{e72e}", tone(0x168471, 0x72d7ba))
-        } else {
-            ("\u{e7ba}", 0xc0693a)
-        };
+        let (symbol, col) =
+            if !state.find && (focused || state.local && !state.loading && state.home) {
+                ("\u{e70d}", tone(ACCENT, 0x85bcff))
+            } else if state.find {
+                ("\u{e721}", tone(MUTED, 0xb3bbc7))
+            } else if state.loading {
+                ("\u{e895}", tone(MUTED, 0xb3bbc7))
+            } else if state.private {
+                ("\u{e72e}", tone(ACCENT, 0x81baff))
+            } else if state.local {
+                ("\u{e80f}", tone(MUTED, 0xb3bbc7))
+            } else if state.secure {
+                ("\u{e72e}", tone(0x168471, 0x72d7ba))
+            } else {
+                ("\u{e7ba}", 0xc0693a)
+            };
         c.icon(rect(r.left + p(4), r.top, p(32), p(36)), symbol, p(15), col);
         for (a, glyph, enabled) in [
             (Back, "\u{e76b}", state.back),
@@ -280,6 +284,15 @@ impl Screen {
                 let mut text = r;
                 text.left += p(9);
                 text.right -= p(28);
+                if state.tabs[i].private {
+                    c.icon(
+                        rect(text.left, text.top, p(20), text.bottom - text.top),
+                        "\u{e890}",
+                        p(15),
+                        tone(0x683991, 0xc8a7ff),
+                    );
+                    text.left += p(22);
+                }
                 if state.playing == Some(i) {
                     c.icon(
                         rect(text.left, text.top, p(20), text.bottom - text.top),
@@ -301,6 +314,27 @@ impl Screen {
                     c.rounded(inset(close, p(2)), p(6), tone(0xdadddf, 0x494e58))
                 }
                 c.icon(close, "\u{e711}", p(11), tone(MUTED, 0xb3bbc7));
+            }
+        }
+        if state.tabs[state.active].private {
+            c.rounded(
+                rect(
+                    r.left + p(8),
+                    r.bottom - p(2),
+                    r.right - r.left - p(16),
+                    p(3),
+                ),
+                p(1),
+                0xa779ee,
+            );
+            if self.tabs == 1 && self.area(Find).left - r.right >= p(102) {
+                c.text(
+                    rect(r.right + p(6), r.top, p(93), p(36)),
+                    "Инкогнито",
+                    p(13),
+                    MEDIUM,
+                    tone(0x683991, 0xc8a7ff),
+                );
             }
         }
         if state.loading {
@@ -361,18 +395,24 @@ impl Screen {
             } else {
                 c.left(
                     self.edit(false),
-                    "Поиск в DuckDuckGo или адрес сайта",
+                    &format!("Поиск в {} или адрес сайта", state.engine.label()),
                     p(17),
                     0,
                     tone(0x646d79, 0xb3bbc9),
                 )
             }
             c.icon(
-                rect(x + p(7), y, p(46), p(60)),
-                "\u{e721}",
-                p(21),
+                rect(x + p(35), y, p(19), p(60)),
+                "\u{e70d}",
+                p(11),
                 tone(0x616d7c, 0xb3bbc9),
             );
+            let (glyph, color) = match state.engine {
+                crate::net::Provider::Google => ("G", tone(0x245fca, 0x8ab4f8)),
+                crate::net::Provider::Duck => ("D", tone(0xc14b28, 0xff986e)),
+                crate::net::Provider::Lite => ("D", tone(0x126b51, 0x74dbbe)),
+            };
+            c.text(rect(x + p(9), y, p(30), p(60)), glyph, p(20), MEDIUM, color);
             let send = inset(self.area(Submit), p(1) - (2. * t) as i32);
             c.rounded(send, p(24), mix(0x397cc2, 0x205b9a, t));
             c.icon(send, "\u{e72a}", p(20), field);
@@ -396,48 +436,61 @@ impl Screen {
                 tone(INK, 0xe3e8ef),
             );
         }
-        for i in 0..=state.pins.len() {
-            let url = state.pins.get(i).and_then(|v| url::Url::parse(v).ok());
-            let host = url
-                .as_ref()
-                .and_then(|u| u.host_str())
-                .unwrap_or("")
-                .trim_start_matches("www.");
-            let title = match host {
-                "" => "Добавить",
-                "youtube.com" => "YouTube",
-                h => h,
-            };
-            let a = Quick(i);
-            let t = state.motion.level(a, state.hover);
-            let r = offset(self.pin_area(i, state.pins.len()), rise);
-            if !intersects(dirty, inset(r, -p(8))) {
-                continue;
-            }
-            let x = (r.left + r.right) / 2;
-            let y = r.top + p(5) - p((3. * t) as i32);
-            let tile = inset(rect(x - p(30), y, p(60), p(60)), -p((2. * t) as i32));
-            g.shape(c, self, tile, p(17), field, 0.78 + 0.22 * t);
-            match host {
-                "" => c.icon(tile, "\u{e710}", p(23), tone(ACCENT, 0x85bcff)),
-                "youtube.com" => {
-                    let cy = (tile.top + tile.bottom) / 2;
-                    c.rounded(rect(x - p(19), cy - p(13), p(38), p(26)), p(8), 0xe32b33);
-                    c.poly(
-                        &[(x - p(4), cy - p(7)), (x - p(4), cy + p(7)), (x + p(7), cy)],
-                        WHITE,
-                    );
+        if state.tabs[state.active].private {
+            c.text(
+                rect(x, y + p(86), search.right - x, p(35)),
+                "Инкогнито",
+                p(21),
+                MEDIUM,
+                tone(0x683991, 0xc8a7ff),
+            );
+            c.text(
+                rect(x, y + p(124), search.right - x, p(27)),
+                "Запросы и входы не сохраняются после закрытия вкладки.",
+                p(15),
+                0,
+                tone(MUTED, 0xb3bbc9),
+            );
+        } else if !state.show_history {
+            for i in 0..=state.pins.len() {
+                let url = state.pins.get(i).and_then(|v| url::Url::parse(&v.url).ok());
+                let host = url
+                    .as_ref()
+                    .and_then(|u| u.host_str())
+                    .unwrap_or("")
+                    .trim_start_matches("www.");
+                let title = state.pins.get(i).map_or("Добавить", |v| v.title.as_str());
+                let a = Quick(i);
+                let t = state.motion.level(a, state.hover);
+                let r = offset(self.pin_area(i, state.pins.len()), rise);
+                if !intersects(dirty, inset(r, -p(8))) {
+                    continue;
                 }
-                _ => c.text(
-                    tile,
-                    &title.chars().take(1).collect::<String>().to_uppercase(),
-                    p(26),
-                    MEDIUM,
-                    tone(INK, 0xe3e8ef),
-                ),
+                let x = (r.left + r.right) / 2;
+                let y = r.top + p(5) - p((3. * t) as i32);
+                let tile = inset(rect(x - p(30), y, p(60), p(60)), -p((2. * t) as i32));
+                g.shape(c, self, tile, p(17), field, 0.78 + 0.22 * t);
+                match host {
+                    "" => c.icon(tile, "\u{e710}", p(23), tone(ACCENT, 0x85bcff)),
+                    "youtube.com" => {
+                        let cy = (tile.top + tile.bottom) / 2;
+                        c.rounded(rect(x - p(20), cy - p(14), p(40), p(28)), p(8), 0xff0033);
+                        c.poly(
+                            &[(x - p(4), cy - p(7)), (x - p(4), cy + p(7)), (x + p(7), cy)],
+                            WHITE,
+                        );
+                    }
+                    _ => c.text(
+                        tile,
+                        &title.chars().take(1).collect::<String>().to_uppercase(),
+                        p(26),
+                        MEDIUM,
+                        tone(INK, 0xe3e8ef),
+                    ),
+                }
+                let caption = rect(r.left, r.top + p(71), r.right - r.left, p(25));
+                c.text(caption, title, p(14), MEDIUM, tone(0x414d5b, 0xd8e0ed));
             }
-            let caption = rect(r.left, r.top + p(71), r.right - r.left, p(25));
-            c.text(caption, title, p(14), MEDIUM, tone(0x414d5b, 0xd8e0ed));
         }
         if self.view() > p(378) {
             let r = self.area(Theme);
@@ -471,7 +524,11 @@ pub struct Bar<'a> {
     pub titles: &'a [String],
     pub active: usize,
     pub playing: Option<usize>,
-    pub pins: &'a [String],
+    pub(super) tabs: &'a [super::Tab],
+    pub show_history: bool,
+    pub home: bool,
+    pub engine: crate::net::Provider,
+    pub(super) pins: &'a [super::pins::Pin],
 }
 #[cfg(test)]
 mod tests {

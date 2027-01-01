@@ -257,6 +257,8 @@ fn tree(source: &str, url: &Url) -> Option<Vec<u8>> {
                     ("role", a.role),
                     ("title", a.title),
                     ("aria-label", a.aria_label),
+                    ("aria-labelledby", a.aria_labelledby),
+                    ("aria-hidden", a.aria_hidden),
                     ("label", a.label),
                     ("data", a.data),
                     ("tabindex", a.tabindex),
@@ -578,6 +580,26 @@ mod lifecycle {
             ])
         );
         assert!(out[6][3]["proposal"].is_null());
+    }
+    #[test]
+    fn agent_batch_labels_keys_and_extraction() {
+        let out = transcript(
+            r#"<label for=q>City</label><input id=q><input type=checkbox name=yes><button type=button>Go</button><div class=item><span>Public</span><span hidden>Private</span><input type=password value=secret></div>"#,
+            "let q=document.querySelector('#q');q.addEventListener('keydown',e=>document.title=e.key+q.value);document.querySelector('button').addEventListener('mouseover',()=>document.title+='!')",
+            json!({"agent":true}),
+            &[
+                json!({"op":"run","steps":[{"op":"fill","label":"City","value":"Oslo"},{"op":"press","css":"#q","value":"Enter"},{"op":"check","label":"yes"},{"op":"check","label":"yes"},{"op":"hover","label":"Go"}]}),
+                json!({"op":"query","css":"div.item","from":0,"limit":2}),
+                json!({"op":"run","steps":[{"op":"click","css":"input"}]}),
+                json!({"op":"run","steps":[{"op":"fill","css":"input[type=password]","value":"x"}]}),
+            ],
+        );
+        assert_eq!(out[1][3]["failure"], "");
+        assert_eq!(out[1][0], "EnterOslo!");
+        assert_eq!(out[1][3]["controls"][1][4], "checked");
+        assert_eq!(out[2][3]["extracted"]["rows"], json!([["div", "Public"]]));
+        assert_eq!(out[3][3]["failure"], "step 1: Ambiguous control");
+        assert_eq!(out[4][3]["failure"], "step 1: Control not found");
     }
     #[test]
     fn child_proxy_only_delivers_messages() {

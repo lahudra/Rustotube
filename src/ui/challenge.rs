@@ -97,10 +97,23 @@ fn init() -> WinResult<()> {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Purpose {
     Check,
+    Search,
     Embed,
     YouTube,
     Mail,
     Site,
+}
+// Only typed account addresses, never arbitrary links/redirects or script navigation.
+pub(super) fn account_target(input: &str) -> Option<(Url, Purpose)> {
+    let url = allowed(input)?;
+    let purpose = match url.domain()? {
+        "mail.google.com" | "accounts.google.com" | "myaccount.google.com" => Purpose::Mail,
+        "gmail.com" | "www.gmail.com" => {
+            return Some((allowed("https://mail.google.com/mail/u/0/")?, Purpose::Mail));
+        }
+        _ => return None,
+    };
+    Some((url, purpose))
 }
 const EMBED_HOST: &str = "player.rustotube.example";
 const EMBED_PAGE: &str = "https://player.rustotube.example/watch.html";
@@ -116,11 +129,14 @@ fn player_html(watch: &Url, start: u32) -> Option<String> {
 }
 impl Purpose {
     // Only explicit account actions can access a durable user data folder.
+    fn persistent(self, private: bool) -> Option<&'static str> {
+        if private { None } else { self.profile() }
+    }
     fn profile(self) -> Option<&'static str> {
         match self {
             Self::YouTube | Self::Mail => Some("Google"),
             Self::Site => Some("Sites"),
-            Self::Check | Self::Embed => None,
+            Self::Search | Self::Check | Self::Embed => None,
         }
     }
     fn permits(self, origin: &url::Origin, uri: &str) -> bool {
@@ -136,6 +152,7 @@ impl Purpose {
         let host = url.domain().unwrap_or_default();
         match self {
             Self::Check | Self::Site | Self::Embed => false,
+            Self::Search => host == "consent.google.com",
             Self::YouTube => matches!(
                 host,
                 "accounts.google.com"
@@ -149,6 +166,7 @@ impl Purpose {
                 "accounts.google.com"
                     | "mail.google.com"
                     | "myaccount.google.com"
+                    | "consent.google.com"
                     | "workspace.google.com"
             ),
         }
@@ -159,6 +177,7 @@ pub(super) struct View {
     original: Url,
     current: RefCell<String>,
     blocked: Cell<bool>,
+    follow: RefCell<Option<String>>,
     fullscreen: Cell<Option<bool>>,
     touched: Cell<Instant>,
     hwnd: HWND,
@@ -188,9 +207,10 @@ impl View {
         url: Url,
         purpose: Purpose,
         start: u32,
+        private: bool,
     ) -> WinResult<Rc<Self>> {
         init()?;
-        let (folder, temporary) = if let Some(name) = purpose.profile() {
+        let (folder, temporary) = if let Some(name) = purpose.persistent(private) {
             let base = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(E_FAIL)?);
             if !base.is_absolute() {
                 return Err(E_FAIL.into());
@@ -227,6 +247,7 @@ impl View {
                 url.origin().ascii_serialization()
             }),
             blocked: Cell::new(false),
+            follow: RefCell::new(None),
             fullscreen: Cell::new(None),
             touched: Cell::new(Instant::now()),
             bounds: Cell::new(bounds(s)),
@@ -257,7 +278,7 @@ impl View {
             }));
         unsafe {
             let opts = CoreWebView2EnvironmentOptions::default();
-            opts.set_exclusive_user_data_folder_access(purpose.profile().is_none());
+            opts.set_exclusive_user_data_folder_access(purpose.persistent(private).is_none());
             opts.set_additional_browser_arguments("--disable-gpu --disable-extensions --disable-features=SpareRendererForSitePerProcess,BackForwardCache --disable-gpu-shader-disk-cache --disk-cache-size=1048576 --media-cache-size=1048576 --js-flags=--optimize_for_size".into());
             let env_options: ICoreWebView2EnvironmentOptions = opts.into();
             CreateCoreWebView2EnvironmentWithOptions(
@@ -300,7 +321,7 @@ impl View {
         ));
         unsafe {
             let opts = env.CreateCoreWebView2ControllerOptions()?;
-            opts.SetIsInPrivateModeEnabled(self.purpose.profile().is_none())?;
+            opts.SetIsInPrivateModeEnabled(self.profile.0.is_some())?;
             env.CreateCoreWebView2ControllerWithOptions(Window(self.hwnd), &opts, &handler)
         }
     }
@@ -352,7 +373,7 @@ impl View {
             settings.SetAreDefaultScriptDialogsEnabled(false)?;
             settings.SetIsStatusBarEnabled(false)?;
             settings.SetAreBrowserAcceleratorKeysEnabled(false)?;
-            settings.SetIsPasswordAutosaveEnabled(false)?;
+            settings.SetIsPasswordAutosaveEnabled(self.profile.0.is_none())?;
             settings.SetIsGeneralAutofillEnabled(false)?;
             settings.SetIsSwipeNavigationEnabled(false)?;
             if let Ok(v) = web.cast::<ICoreWebView2_19>() {
@@ -374,6 +395,16 @@ impl View {
                             return args.SetCancel(true);
                         };
                         let ok = v.purpose.permits(&origin, &uri);
+                        // User clicks can leave an anonymous search panel; never transfer a profile.
+                        if !ok && v.purpose == Purpose::Search {
+                            let mut user = windows::core::BOOL::default();
+                            if args.IsUserInitiated(&mut user).is_ok()
+                                && user.as_bool()
+                                && allowed(&uri).is_some()
+                            {
+                                v.follow.replace(Some(uri.clone()));
+                            }
+                        }
                         v.blocked.set(!ok);
                         if !ok {
                             args.SetCancel(true)?
@@ -391,10 +422,24 @@ impl View {
                 })),
                 &mut token,
             )?;
+            let weak = Rc::downgrade(self);
             web.add_NewWindowRequested(
-                &NewWindowRequestedEventHandler::create(Box::new(|_, args| {
+                &NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
                     if let Some(a) = args {
-                        a.SetHandled(true)?
+                        a.SetHandled(true)?;
+                        let mut user = windows::core::BOOL::default();
+                        if let Some(v) = weak.upgrade()
+                            && v.purpose == Purpose::Search
+                            && a.IsUserInitiated(&mut user).is_ok()
+                            && user.as_bool()
+                        {
+                            let mut uri = PWSTR::null();
+                            a.Uri(&mut uri)?;
+                            let dest = take_pwstr(uri);
+                            if allowed(&dest).is_some() {
+                                v.follow.replace(Some(dest));
+                            }
+                        }
                     }
                     Ok(())
                 })),
@@ -628,6 +673,9 @@ impl View {
             "Вернуться на сайт"
         }
     }
+    pub(super) fn durable(&self) -> bool {
+        self.profile.0.is_none()
+    }
     pub fn label(&self) -> String {
         if self.controller.borrow().is_none() {
             return "Открываем защищённую страницу…".into();
@@ -637,7 +685,9 @@ impl View {
         }
         match self.purpose {
             Purpose::Embed => "Официальный плеер YouTube",
+            Purpose::Search => "Поиск Google · временный профиль",
             Purpose::Check => "После галочки нажмите Submit или «Продолжить» на самой странице.",
+            _ if self.profile.0.is_some() => "Инкогнито · временная панель",
             _ => "Профиль на этом устройстве",
         }
         .into()
@@ -767,6 +817,9 @@ fn bounds(s: Screen) -> Bounds {
 pub(super) fn close_button(s: Screen) -> RECT {
     rect(s.w - s.px(126), s.bar() + s.px(6), s.px(112), s.px(34))
 }
+pub(super) fn password_button(s: Screen) -> RECT {
+    rect(s.px(12), s.bar() + s.px(6), s.px(106), s.px(34))
+}
 pub(super) fn resume_button(s: Screen) -> RECT {
     rect(s.w - s.px(302), s.bar() + s.px(6), s.px(166), s.px(34))
 }
@@ -799,7 +852,17 @@ impl Browser {
         let Some(url) = allowed(self.url()) else {
             return;
         };
-        self.start_view(url, Purpose::Check);
+        let google = self.page.as_ref().and_then(|p| p.widget.as_deref()) == Some("Google")
+            && url.origin().ascii_serialization() == "https://www.google.com"
+            && url.path() == "/search";
+        self.start_view(
+            url,
+            if google {
+                Purpose::Search
+            } else {
+                Purpose::Check
+            },
+        );
     }
     pub(super) fn official_video(&mut self) {
         self.official_at(0);
@@ -819,7 +882,7 @@ impl Browser {
     }
     pub(super) fn account(&mut self, mail: bool) {
         let (uri, purpose) = if mail {
-            ("https://mail.google.com/", Purpose::Mail)
+            ("https://mail.google.com/mail/u/0/", Purpose::Mail)
         } else {
             (
                 "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F",
@@ -851,7 +914,7 @@ impl Browser {
         };
         self.start_view(url, purpose);
     }
-    fn start_view(&mut self, url: Url, purpose: Purpose) {
+    pub(super) fn start_view(&mut self, url: Url, purpose: Purpose) {
         self.start_view_at(url, purpose, 0);
     }
     fn start_view_at(&mut self, url: Url, purpose: Purpose, start: u32) {
@@ -859,13 +922,15 @@ impl Browser {
             return;
         }
         if self.player.is_some() {
-            self.notice = Some("Сначала остановите плеер, чтобы открыть панель.");
+            self.alert("Сначала остановите плеер, чтобы открыть панель.");
             self.redraw();
             return;
         }
         if let Some(loader) = &self.loader {
             loader.cancel()
         }
+        self.loading = false;
+        self.suggestions = Default::default();
         self.motion.cancel();
         self.attach(None);
         if purpose == Purpose::Embed {
@@ -882,7 +947,14 @@ impl Browser {
             ShowWindow(self.search, SW_HIDE);
             SetFocus(self.hwnd);
         }
-        match View::create(self.hwnd, self.screen, url, purpose, start) {
+        match View::create(
+            self.hwnd,
+            self.screen,
+            url,
+            purpose,
+            start,
+            self.incognito(),
+        ) {
             Ok(view) if unsafe { SetTimer(self.hwnd, TIMER, 500, None) } != 0 => {
                 view.apply_theme(self.dark());
                 set_text(self.address, &view.origin());
@@ -890,6 +962,7 @@ impl Browser {
                 self.challenge = Some(view);
                 self.notice = None
             }
+            _ if purpose.profile().is_some() => self.alert(UNAVAILABLE),
             _ => self.notice = Some(UNAVAILABLE),
         }
         self.redraw()
@@ -912,6 +985,12 @@ impl Browser {
         let Some(v) = self.challenge.as_ref() else {
             return;
         };
+        let follow = v.follow.borrow_mut().take();
+        if let Some(dest) = follow {
+            self.close_challenge();
+            self.visit(dest);
+            return;
+        }
         if let Some(request) = v.fullscreen.take()
             && request != self.screen.full
         {
@@ -925,11 +1004,11 @@ impl Browser {
         if unsafe { GetFocus() } != self.address && read_text(self.address) != v.origin() {
             set_text(self.address, &v.origin())
         }
-        let is_check = v.purpose == Purpose::Check;
+        let is_check = matches!(v.purpose, Purpose::Check | Purpose::Search);
         let reason = if is_check && v.touched.get().elapsed().as_secs() >= IDLE {
             Some("Приватная панель закрыта после пяти минут бездействия.")
         } else if over_budget(
-            v.purpose.profile().is_some(),
+            v.profile.0.is_none(),
             v.usage
                 .get()
                 .private
@@ -992,6 +1071,21 @@ fn embed_contains_only_a_validated_video_id() {
         )
         .is_none()
     );
+}
+#[test]
+fn private_tabs_never_choose_a_disk_profile() {
+    for purpose in [
+        Purpose::Mail,
+        Purpose::YouTube,
+        Purpose::Site,
+        Purpose::Check,
+        Purpose::Embed,
+    ] {
+        assert!(purpose.persistent(true).is_none())
+    }
+    assert!(account_target("https://accounts.google.com.example.org/").is_none());
+    assert!(account_target("http://mail.google.com/").is_none());
+    assert!(account_target("https://mail.google.com/mail/u/0/").is_some());
 }
 #[test]
 fn separate_account_scopes() {
