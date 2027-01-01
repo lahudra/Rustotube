@@ -32,7 +32,7 @@ pub(super) fn bounded(file: fs::File, limit: usize) -> io::Result<Zeroizing<Vec<
     }
     Ok(data)
 }
-fn crypt(data: &[u8], purpose: &str, protect: bool) -> io::Result<Zeroizing<Vec<u8>>> {
+pub(super) fn crypt(data: &[u8], purpose: &str, protect: bool) -> io::Result<Zeroizing<Vec<u8>>> {
     let blob = |s: &[u8]| CRYPT_INTEGER_BLOB {
         cbData: s.len() as u32,
         pbData: s.as_ptr().cast_mut(),

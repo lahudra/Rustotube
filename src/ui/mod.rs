@@ -446,7 +446,14 @@ impl Browser {
             let url = self.url().to_string();
             self.rail.observe(&page, url);
             set_text(self.search, query);
-            cue(self.search, "Поиск на YouTube");
+            cue(
+                self.search,
+                if page.youtube_en {
+                    "Search YouTube"
+                } else {
+                    "Поиск на YouTube"
+                },
+            );
         }
         if let Some(form) = &page.form
             && !(refresh
@@ -558,6 +565,17 @@ impl Browser {
     fn ready(&mut self) {
         if let Some(result) = self.loader.as_ref().and_then(|l| l.take()) {
             match result {
+                Ok((_, net::Resource::Comments(rows))) => {
+                    if let Some(doc) = self.page.as_mut() {
+                        crate::engine::youtube::comments::append(doc, rows);
+                        self.selection = None;
+                        self.selecting = None;
+                        self.matched = None;
+                        self.hover = Action::None;
+                        self.reflow();
+                        self.redraw()
+                    }
+                }
                 Ok((_, net::Resource::Refresh(doc, program))) => {
                     self.attach(Some(program));
                     if let Some(doc) = doc {
@@ -635,6 +653,7 @@ impl Browser {
         self.start_view(url, purpose);
     }
     fn visit(&mut self, url: String) {
+        let url = self.localize(url);
         self.tabs[self.active].stopped = false;
         let jump = !self.failed
             && !self.loading
@@ -849,7 +868,11 @@ impl Browser {
         }
         let y = y.clamp(0, self.max_scroll());
         if self.scroll != y {
+            let downward = y > self.scroll;
             self.scroll = y;
+            if downward {
+                self.load_comments(false);
+            }
             if self.embedded() {
                 self.resize_view();
             } else if self.current_media() {
@@ -1224,6 +1247,18 @@ impl Browser {
                     self.visit(f.target(&q, None));
                 }
             }
+            Action::Link(id) if self.discussion().is_some_and(|c| c.write == id) => {
+                if let Some(mut uri) = self.link(id).and_then(|s| url::Url::parse(&s).ok())
+                    && uri.domain() == Some("www.youtube.com")
+                    && uri.set_host(Some("m.youtube.com")).is_ok()
+                {
+                    uri.query_pairs_mut().append_pair("app", "m");
+                    self.start_view(uri, challenge::Purpose::Discussion);
+                }
+            }
+            Action::Link(id) if self.discussion().is_some_and(|c| c.more == id) => {
+                self.load_comments(true)
+            }
             Action::Link(1) if self.check() == Some(Check::Retry) => self.travel(0),
             Action::Link(1) if self.check() == Some(Check::Offer) => self.verify(None),
             Action::Submit if self.check() == Some(Check::Answer) => {
@@ -1375,6 +1410,16 @@ impl Browser {
                     "Изображения: выкл.   ·   Включить"
                 },
             );
+            if self.video_search() && self.challenge.is_none() {
+                add(
+                    22,
+                    if self.yt_en() {
+                        "YouTube · Русский"
+                    } else {
+                        "YouTube · English"
+                    },
+                );
+            }
             let themes = self.theme_menu();
             if !themes.is_null() {
                 AppendMenuW(menu, MF_POPUP, themes as usize, w!("Настройки · Тема"));
@@ -1425,6 +1470,7 @@ impl Browser {
                 19 => self.pick_engine(false),
                 20 => self.clear_queries(),
                 21 => self.passwords(),
+                22 => self.switch_yt_locale(),
                 30..=32 => self.choose_theme(id as usize),
                 16 => self.pin_current(),
                 14 => {
@@ -1611,7 +1657,15 @@ impl Browser {
         let preview = match self.hover {
             Action::Link(id) if self.form().is_some_and(|v| v.link == id) => None,
             Action::Link(1) if self.video_search() || self.check().is_some() => None,
-            Action::Link(2) if self.poster() => Some("Смотреть во встроенном плеере".into()),
+            Action::Link(2) if self.poster() => Some(
+                if self.yt_en() {
+                    "Play in Rustotube"
+                } else {
+                    "Смотреть во встроенном плеере"
+                }
+                .into(),
+            ),
+            Action::Link(id) if self.discussion().is_some_and(|c| c.more == id) => None,
             Action::Link(id) if self.button(id).is_some() => {
                 Some("Кнопка страницы · JavaScript".into())
             }
@@ -1719,7 +1773,7 @@ impl Browser {
                         .iter()
                         .any(|item| matches!(item, crate::engine::Item::Topic { .. }))
                 {
-                    youtube::welcome(c, s, dy, self.rail_width());
+                    youtube::welcome(c, s, dy, self.rail_width(), doc.youtube_en);
                 }
                 for panel in &self.layout.panels {
                     if panel.height <= 0
@@ -1772,11 +1826,27 @@ impl Browser {
                 }
                 for b in self.layout.visible(dirty.top - dy, dirty.bottom - dy) {
                     let r = rect(b.x, b.y + dy, b.width, b.height);
+                    if doc.discussion.is_some()
+                        && let crate::engine::Item::Span { start, style, .. } =
+                            doc.items[b.item as usize]
+                        && style.indent == 2
+                        && style.font.flags & crate::engine::BOLD != 0
+                        && start == b.start
+                    {
+                        youtube::initial(c, r, doc.slice(b));
+                    }
                     if !intersects(r, inset(dirty, -p(8))) {
                         continue;
                     }
                     let Some(mut style) = doc.style(b) else {
-                        c.fill(r, 0xcadad8);
+                        c.fill(
+                            r,
+                            if doc.video_search.is_some() {
+                                0x363636
+                            } else {
+                                0xcadad8
+                            },
+                        );
                         continue;
                     };
                     match doc.items[b.item as usize] {
@@ -1804,6 +1874,7 @@ impl Browser {
                                         s,
                                         error,
                                         self.hover == Action::OfficialVideo,
+                                        doc.youtube_en,
                                     )
                                 }
                             }
@@ -1815,6 +1886,7 @@ impl Browser {
                                 r,
                                 topic as usize,
                                 self.hover == Action::Link(style.link),
+                                doc.youtube_en,
                             );
                             continue;
                         }

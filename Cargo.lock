@@ -526,7 +526,7 @@ dependencies = [
 
 [[package]]
 name = "rustotube"
-version = "0.15.1"
+version = "0.15.2"
 dependencies = [
  "base64",
  "clipboard-win",
@@ -543,6 +543,7 @@ dependencies = [
  "webview2-com",
  "windows",
  "windows-core",
+ "windows-future",
  "windows-sys",
  "winresource",
  "zeroize",

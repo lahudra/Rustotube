@@ -1,6 +1,7 @@
 //! Search preferences and a short-lived view of local, user-entered queries.
 use super::*;
 use crate::net::Provider;
+use zeroize::{Zeroize, Zeroizing};
 const FILE: &str = "queries.dpapi";
 const LIMIT: usize = 160 * 1024;
 const ENGINE: &str = "search.txt";
@@ -14,8 +15,8 @@ pub(super) fn load_provider() -> Provider {
         .find(|p| p.label().as_bytes() == saved.as_slice())
         .unwrap_or_default()
 }
-fn history() -> std::io::Result<Vec<String>> {
-    store::load(FILE, LIMIT)
+fn history() -> std::io::Result<Zeroizing<Vec<String>>> {
+    store::load(FILE, LIMIT).map(Zeroizing::new)
 }
 fn insert(all: &mut Vec<String>, text: &str) {
     let text = text.trim();
@@ -30,10 +31,15 @@ fn insert(all: &mut Vec<String>, text: &str) {
 #[derive(Default)]
 pub(super) struct Suggestions {
     source: Option<Action>,
-    all: Vec<String>,
+    all: Zeroizing<Vec<String>>,
     input: String,
     visible: Vec<usize>,
     selected: Option<usize>,
+}
+impl Drop for Suggestions {
+    fn drop(&mut self) {
+        self.input.zeroize()
+    }
 }
 impl Browser {
     pub(super) fn engine(&self) -> Provider {
@@ -112,7 +118,7 @@ impl Browser {
         }
         if let Ok(mut all) = history() {
             insert(&mut all, text);
-            let _ = store::save(FILE, &all, LIMIT);
+            let _ = store::save(FILE, &*all, LIMIT);
         }
     }
     pub(super) fn sync_suggestions(&mut self) {
@@ -133,10 +139,8 @@ impl Browser {
         };
         let changed = source != self.suggestions.source;
         if changed {
-            self.suggestions = Suggestions {
-                source,
-                ..Default::default()
-            };
+            self.suggestions = Default::default();
+            self.suggestions.source = source;
             if source.is_some() {
                 self.suggestions.all = history().unwrap_or_default()
             }
@@ -152,6 +156,7 @@ impl Browser {
         if !changed && s.input == text {
             return;
         }
+        s.input.zeroize();
         s.input = text;
         s.selected = None;
         let filter = s.input.trim().to_lowercase();
@@ -248,7 +253,7 @@ impl Browser {
         if remove {
             let result = history().and_then(|mut all| {
                 all.retain(|s| s != &q);
-                store::save(FILE, &all, LIMIT)
+                store::save(FILE, &*all, LIMIT)
             });
             if result.is_err() {
                 self.alert("Не удалось удалить запрос.");

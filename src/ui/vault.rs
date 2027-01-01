@@ -128,6 +128,58 @@ fn confirm(owner: HWND, msg: &str) -> bool {
         ) == IDYES
     }
 }
+// This is an additional consent gate for the two UI actions that reveal plaintext.
+// DPAPI remains the on-disk boundary. No PIN, fingerprint or passkey enters Rustotube.
+fn verify_owner(hwnd: HWND) -> windows::core::Result<bool> {
+    use windows::{
+        Security::Credentials::UI::{
+            UserConsentVerificationResult as Outcome, UserConsentVerifier as Verifier,
+            UserConsentVerifierAvailability as State,
+        },
+        Win32::System::WinRT::IUserConsentVerifierInterop,
+    };
+    use windows_future::{AsyncStatus, IAsyncOperation};
+    super::challenge::init()?;
+    match Verifier::CheckAvailabilityAsync()?.join()? {
+        State::NotConfiguredForUser | State::DeviceNotPresent | State::DisabledByPolicy => {
+            return Ok(true);
+        }
+        State::Available => (),
+        _ => return Ok(false),
+    }
+    let api = windows::core::factory::<Verifier, IUserConsentVerifierInterop>()?;
+    let op: IAsyncOperation<Outcome> = unsafe {
+        api.RequestVerificationForWindowAsync(
+            windows::Win32::Foundation::HWND(hwnd),
+            &windows::core::HSTRING::from("Rustotube · Подтвердите доступ к сохранённым паролям"),
+        )?
+    };
+    // Keep the owning STA responsive while Windows displays the modal Hello dialog.
+    let start = std::time::Instant::now();
+    while op.Status()? == AsyncStatus::Started {
+        if start.elapsed().as_secs() > 90 {
+            let _ = op.Cancel();
+            return Ok(false);
+        }
+        unsafe {
+            let mut msg = MSG::default();
+            MsgWaitForMultipleObjects(0, null(), 0, 40, QS_ALLINPUT);
+            for _ in 0..32 {
+                if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) == 0 {
+                    break;
+                }
+                if msg.message == WM_QUIT {
+                    PostQuitMessage(msg.wParam as i32);
+                    let _ = op.Cancel();
+                    return Ok(false);
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+    Ok(op.GetResults()? == Outcome::Verified)
+}
 fn persist(items: &[Login]) -> io::Result<()> {
     if items.len() > MAX {
         return Err(io::ErrorKind::InvalidData.into());
@@ -148,6 +200,13 @@ impl Browser {
         self.photo_ready();
         self.redraw();
     }
+    fn allow_reveal(&self) -> bool {
+        if matches!(verify_owner(self.hwnd), Ok(true)) {
+            return true;
+        }
+        self.alert("Windows не подтвердила доступ. Пароли не показаны и не экспортированы.");
+        false
+    }
     fn manage_logins(&self) -> io::Result<()> {
         let mut items: Vec<Login> = store::load(FILE, LIMIT)?;
         let mut menu = dialog::Dialog {
@@ -157,6 +216,7 @@ impl Browser {
             fields: vec![],
         };
         loop {
+            menu.rows.zeroize();
             menu.rows = items
                 .iter()
                 .map(|l| format!("{}   ·   {}", l.url, l.username))
@@ -209,7 +269,8 @@ impl Browser {
                     if confirm(
                         self.hwnd,
                         "Показать пароль на экране? Убедитесь, что его никто не увидит.",
-                    ) {
+                    ) && self.allow_reveal()
+                    {
                         let value = Zeroizing::new(wide(&items[selected].password));
                         unsafe {
                             MessageBoxW(self.hwnd, value.as_ptr(), w!("Rustotube · Пароль"), MB_OK);
@@ -255,6 +316,9 @@ impl Browser {
                     ) {
                         continue;
                     }
+                    if !self.allow_reveal() {
+                        continue;
+                    }
                     let Some(path) = pick(self.hwnd, true) else {
                         continue;
                     };
@@ -297,4 +361,35 @@ fn csv_browser_roundtrip() {
         parse(b"\xef\xbb\xbf\"url\",\"username\",\"password\",\"guid\"\r\nhttps://site.test,a,b,c")
             .is_some()
     );
+}
+#[test]
+fn distinct_accounts_csv_and_windows_protection() {
+    let items = vec![
+        login(
+            "accounts.google.com",
+            "first@example.test",
+            "some,\"test\"🚲",
+        )
+        .unwrap(),
+        login(
+            "accounts.google.com",
+            "second@example.test",
+            "例\nкириллица",
+        )
+        .unwrap(),
+    ];
+    let raw = Zeroizing::new(serde_json::to_vec(&items).unwrap());
+    let sealed = store::crypt(&raw, FILE, true).unwrap();
+    assert_ne!(*sealed, *store::crypt(&raw, FILE, true).unwrap());
+    assert!(!sealed.windows(5).any(|s| s == b"first"));
+    assert!(store::crypt(&sealed, "queries.dpapi", false).is_err());
+    let decoded: Vec<Login> =
+        serde_json::from_slice(&store::crypt(&sealed, FILE, false).unwrap()).unwrap();
+    let mut csv = Zeroizing::new(vec![]);
+    export(&mut *csv, &decoded).unwrap();
+    let (got, n) = parse(&csv).unwrap();
+    assert_eq!((got.len(), n), (2, 0));
+    for (a, b) in got.iter().zip(&items) {
+        assert!(a.url == b.url && a.username == b.username && a.password == b.password);
+    }
 }

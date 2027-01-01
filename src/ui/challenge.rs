@@ -85,7 +85,7 @@ impl Drop for Apartment {
     }
 }
 thread_local! {static COM:RefCell<Option<Apartment>>=const{RefCell::new(None)};}
-fn init() -> WinResult<()> {
+pub(super) fn init() -> WinResult<()> {
     COM.with(|slot| {
         if slot.borrow().is_none() {
             unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
@@ -150,6 +150,7 @@ pub(super) enum Purpose {
     Search,
     Embed,
     YouTube,
+    Discussion,
     Mail,
     Site,
 }
@@ -209,7 +210,7 @@ impl Purpose {
     }
     fn profile(self) -> Option<&'static str> {
         match self {
-            Self::YouTube | Self::Mail => Some("Google"),
+            Self::YouTube | Self::Discussion | Self::Mail => Some("Google"),
             Self::Site => Some("Sites"),
             Self::Search | Self::Check | Self::Embed => None,
         }
@@ -228,10 +229,11 @@ impl Purpose {
         match self {
             Self::Site | Self::Embed => false,
             Self::Search | Self::Check => same_verifier(origin, host),
-            Self::Mail | Self::YouTube if google_verification(host) => true,
-            Self::YouTube => matches!(
+            Self::Mail | Self::YouTube | Self::Discussion if google_verification(host) => true,
+            Self::YouTube | Self::Discussion => matches!(
                 host,
                 "www.youtube.com"
+                    | "m.youtube.com"
                     | "accounts.youtube.com"
                     | "consent.youtube.com"
                     | "myaccount.google.com"
@@ -274,7 +276,9 @@ pub(super) struct View {
     started: Instant,
     signal: Cell<Option<&'static str>>,
     profile: Rc<Profile>,
-    pressure: Cell<u8>,
+    // Invalidate on WebView's process-list event. Only query resident bytes on ordinary ticks.
+    processes: RefCell<Vec<std::os::windows::io::OwnedHandle>>,
+    refresh: Cell<u8>,
     usage: Cell<Usage>,
     configured: RefCell<Vec<u32>>,
 }
@@ -376,7 +380,8 @@ impl View {
             started: Instant::now(),
             signal: Cell::new(None),
             profile: profile.clone(),
-            pressure: Cell::new(0),
+            processes: RefCell::default(),
+            refresh: Cell::new(0),
             usage: Cell::new(Usage::default()),
             configured: RefCell::new(Vec::new()),
         });
@@ -508,6 +513,50 @@ impl View {
                 let _ = v.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
             }
             let mut token = 0;
+            let weak = Rc::downgrade(self);
+            web.cast::<ICoreWebView2_2>()?
+                .Environment()?
+                .cast::<ICoreWebView2Environment8>()?
+                .add_ProcessInfosChanged(
+                    &ProcessInfosChangedEventHandler::create(Box::new(move |_, _| {
+                        if let Some(v) = weak.upgrade() {
+                            v.refresh.set(0)
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )?;
+            if self.purpose == Purpose::Discussion {
+                // This is a writing surface, not a second player. Never inspect requests,
+                // cookies, messages, the author identity or the comment itself.
+                web.cast::<ICoreWebView2_8>()?.SetIsMuted(true)?;
+                let env = web.cast::<ICoreWebView2_2>()?.Environment()?;
+                for pattern in [
+                    "https://*.googlevideo.com/*",
+                    "https://i.ytimg.com/vi/*",
+                    "https://i.ytimg.com/vi_webp/*",
+                ] {
+                    web.AddWebResourceRequestedFilter(
+                        &windows::core::HSTRING::from(pattern),
+                        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                    )?;
+                }
+                web.add_WebResourceRequested(
+                    &WebResourceRequestedEventHandler::create(Box::new(move |_, a| {
+                        if let Some(a) = a {
+                            let response = env.CreateWebResourceResponse(
+                                None,
+                                403,
+                                windows::core::w!("Media disabled"),
+                                windows::core::w!("Cache-Control: no-store"),
+                            )?;
+                            a.SetResponse(&response)?;
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )?;
+            }
             let origin = url.origin();
             let weak = Rc::downgrade(self);
             web.add_NavigationStarting(
@@ -525,7 +574,10 @@ impl View {
                         let account = allowed(&uri).is_some_and(|url| net::google_account(&url))
                             && !matches!(
                                 v.purpose,
-                                Purpose::YouTube | Purpose::Mail | Purpose::Embed
+                                Purpose::YouTube
+                                    | Purpose::Discussion
+                                    | Purpose::Mail
+                                    | Purpose::Embed
                             );
                         let returning = v.purpose == Purpose::Search
                             && v.return_origin
@@ -782,47 +834,62 @@ impl View {
         }
     }
     fn sample(&self) -> WinResult<Usage> {
-        let view = self.controller.borrow();
-        let Some(c) = view.as_ref() else {
-            return Ok(Usage::default());
-        };
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
         let mut total = Usage::default();
         unsafe {
             total.add(GetCurrentProcess());
-            let env = c
-                .CoreWebView2()?
-                .cast::<ICoreWebView2_2>()?
-                .Environment()?
-                .cast::<ICoreWebView2Environment8>()?;
-            let list = env.GetProcessInfos()?;
-            let mut count = 0;
-            list.Count(&mut count)?;
-            for i in 0..count.min(128) {
-                let Ok(info) = list.GetValueAtIndex(i) else {
-                    continue;
+            // Keep the memory check at 500 ms. Re-enumerate on churn and as a fallback every 5 s.
+            if self.refresh.get() == 0 {
+                let view = self.controller.borrow();
+                let Some(c) = view.as_ref() else {
+                    return Ok(total);
                 };
-                let mut pid = 0;
-                if info.ProcessId(&mut pid).is_err()
-                    || pid <= 0
-                    || pid as u32 == GetCurrentProcessId()
-                {
-                    continue;
-                }
-                let pid = pid as u32;
-                let mut seen = self.configured.borrow_mut();
-                if seen.len() < 128 && !seen.contains(&pid) {
-                    let mut kind = COREWEBVIEW2_PROCESS_KIND::default();
-                    if info.Kind(&mut kind).is_ok() {
-                        cap_webview(pid, kind);
-                        seen.push(pid)
+                let mut next = vec![];
+                let mut pids = Vec::new();
+                let env = c
+                    .CoreWebView2()?
+                    .cast::<ICoreWebView2_2>()?
+                    .Environment()?
+                    .cast::<ICoreWebView2Environment8>()?;
+                let list = env.GetProcessInfos()?;
+                let mut count = 0;
+                list.Count(&mut count)?;
+                for i in 0..count.min(128) {
+                    let Ok(info) = list.GetValueAtIndex(i) else {
+                        continue;
+                    };
+                    let mut pid = 0;
+                    if info.ProcessId(&mut pid).is_err()
+                        || pid <= 0
+                        || pid as u32 == GetCurrentProcessId()
+                    {
+                        continue;
+                    }
+                    let pid = pid as u32;
+                    if pids.contains(&pid) {
+                        continue;
+                    }
+                    pids.push(pid);
+                    let mut seen = self.configured.borrow_mut();
+                    if seen.len() < 128 && !seen.contains(&pid) {
+                        let mut kind = COREWEBVIEW2_PROCESS_KIND::default();
+                        if info.Kind(&mut kind).is_ok() {
+                            cap_webview(pid, kind, self.purpose);
+                            seen.push(pid)
+                        }
+                    }
+                    // Query only processes reported by this private WebView2 environment.
+                    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                    if !process.is_null() {
+                        next.push(OwnedHandle::from_raw_handle(process));
                     }
                 }
-                // Query only processes reported by this private WebView2 environment.
-                let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-                if !process.is_null() {
-                    total.add(process);
-                    CloseHandle(process);
-                }
+                self.processes.replace(next);
+                self.refresh.set(10);
+            }
+            self.refresh.set(self.refresh.get().saturating_sub(1));
+            for p in self.processes.borrow().iter() {
+                total.add(p.as_raw_handle());
             }
         }
         Ok(total)
@@ -908,9 +975,11 @@ impl View {
 // One-time resident-set quotas on the dedicated environment only. Some
 // sandboxed children do not grant SET_QUOTA. Never change their ACLs, trim
 // working sets on a timer or try to control other Edge instances.
-fn cap_webview(pid: u32, kind: COREWEBVIEW2_PROCESS_KIND) {
+fn cap_webview(pid: u32, kind: COREWEBVIEW2_PROCESS_KIND, purpose: Purpose) {
     let budget = match kind {
         COREWEBVIEW2_PROCESS_KIND_BROWSER => 52,
+        // Allow more room for hot search scripts under the aggregate cap.
+        COREWEBVIEW2_PROCESS_KIND_RENDERER if purpose == Purpose::Search => 64,
         COREWEBVIEW2_PROCESS_KIND_RENDERER => 46,
         COREWEBVIEW2_PROCESS_KIND_GPU => 24,
         COREWEBVIEW2_PROCESS_KIND_UTILITY => 18,
@@ -961,31 +1030,41 @@ fn signal(view: &Weak<View>, msg: &'static str) {
         v.signal.set(Some(msg))
     }
 }
-fn over_budget(persistent: bool, bytes: usize, strikes: &Cell<u8>) -> bool {
-    use crate::isolation::MIB;
-    if !persistent {
-        return bytes > 350 * MIB;
-    }
-    // Allow short navigation spikes, but not sustained pressure or runaway allocation.
-    strikes.set(if bytes > 384 * MIB {
-        strikes.get().saturating_add(1)
-    } else {
-        0
-    });
-    bytes > 400 * MIB || strikes.get() >= 4
+fn over_budget(purpose: Purpose, usage: Usage, scripts: usize) -> bool {
+    // Private commit and resident pages overlap; these are two ceilings, not additive.
+    let limit = match purpose {
+        Purpose::Check => 350,
+        _ => 400,
+    } * crate::isolation::MIB;
+    usage.private.max(usage.working).saturating_add(scripts) > limit
 }
 #[test]
-fn profile_budget_has_a_short_grace_period() {
+fn page_budgets_include_host_and_script_worker() {
     use crate::isolation::MIB;
-    let n = Cell::new(0);
-    assert!(over_budget(false, 351 * MIB, &n));
-    for _ in 0..3 {
-        assert!(!over_budget(true, 390 * MIB, &n));
+    let at = Usage {
+        private: 390 * MIB,
+        working: 400 * MIB,
+    };
+    for p in [
+        Purpose::Embed,
+        Purpose::Search,
+        Purpose::YouTube,
+        Purpose::Discussion,
+        Purpose::Mail,
+        Purpose::Site,
+    ] {
+        assert!(!over_budget(p, at, 0));
+        assert!(over_budget(p, at, 1));
+        assert!(over_budget(
+            p,
+            Usage {
+                private: 401 * MIB,
+                working: 100 * MIB
+            },
+            0
+        ));
     }
-    assert!(over_budget(true, 390 * MIB, &n));
-    assert!(!over_budget(true, 380 * MIB, &n));
-    assert_eq!(n.get(), 0);
-    assert!(over_budget(true, 401 * MIB, &n));
+    assert!(over_budget(Purpose::Check, at, 0));
 }
 fn bounds(s: Screen, purpose: Purpose) -> Bounds {
     let top = s.bar()
@@ -1072,7 +1151,7 @@ impl Browser {
             ("https://mail.google.com/mail/u/0/", Purpose::Mail)
         } else {
             (
-                "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F",
+                "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fm.youtube.com%2F%3Fapp%3Dm",
                 Purpose::YouTube,
             )
         };
@@ -1121,6 +1200,9 @@ impl Browser {
         }
         if let Some(loader) = &self.loader {
             loader.cancel()
+        }
+        if let Some(thread) = self.page.as_mut().and_then(|d| d.discussion.as_mut()) {
+            thread.busy = false;
         }
         self.loading = false;
         self.suggestions = Default::default();
@@ -1204,14 +1286,7 @@ impl Browser {
         let is_check = matches!(v.purpose, Purpose::Check | Purpose::Search);
         let reason = if is_check && v.touched.get().elapsed().as_secs() >= IDLE {
             Some("Приватная панель закрыта после пяти минут бездействия.")
-        } else if over_budget(
-            v.profile.0.is_none(),
-            v.usage
-                .get()
-                .private
-                .max(v.usage.get().working + crate::script::script_bytes()),
-            &v.pressure,
-        ) {
+        } else if over_budget(v.purpose, v.usage.get(), crate::script::script_bytes()) {
             Some("Панель закрыта: превышен лимит памяти.")
         } else if elapsed >= START_TIMEOUT && v.controller.borrow().is_none() {
             Some(UNAVAILABLE)
@@ -1274,6 +1349,7 @@ fn private_tabs_never_choose_a_disk_profile() {
     for purpose in [
         Purpose::Mail,
         Purpose::YouTube,
+        Purpose::Discussion,
         Purpose::Site,
         Purpose::Check,
         Purpose::Embed,
@@ -1409,4 +1485,17 @@ fn normal_webviews_start_under_the_browser_bar() {
         }
         assert_eq!(bounds(s, Purpose::Check).top, s.bar() + s.px(46));
     }
+}
+
+#[test]
+fn writing_comments_uses_google_profile_not_guest_embed() {
+    let purpose = Purpose::Discussion;
+    let origin = allowed("https://m.youtube.com/watch?v=jNQXAC9IVRw")
+        .unwrap()
+        .origin();
+    assert_eq!(purpose.persistent(false), Some("Google"));
+    assert_eq!(purpose.persistent(true), None);
+    assert!(purpose.permits(&origin, "https://accounts.google.com/ServiceLogin"));
+    assert!(!purpose.permits(&origin, "https://m.youtube.com.example.org/watch"));
+    assert!(!purpose.permits(&origin, "https://mail.google.com/"));
 }

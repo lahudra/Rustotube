@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1140" height="268" viewBox="0 0 1140 268" role="img" aria-labelledby="title note">
+  <title id="title">Rustotube · A browser for agents and people</title>
+  <desc id="note">Compact MCP after a form edit. Two changed rows took 23 tokens, versus 144 for the full 15-control snapshot.</desc>
+  <defs><clipPath id="frame"><rect width="1140" height="268" rx="20"/></clipPath></defs>
+  <g clip-path="url(#frame)" font-family="Segoe UI, Arial, sans-serif">
+    <path fill="#10151f" d="M0 0h1140v268H0z"/>
+    <circle cx="469" cy="217" r="33" fill="#bcdaff"/>
+    <path d="M0 188L166 219 288 198 370 212 444 192 512 209 684 191 900 228 1140 196V268H0" fill="#26384d"/>
+    <path d="M0 207L98 218 166 215 270 236 423 209 515 223 650 203 832 228 1041 219 1140 186V268H0" fill="#1d2d42"/>
+    <path d="M0 230L112 244 206 232 376 253 615 222 911 256 1140 215V268H0" fill="#152132"/>
+    <g transform="translate(44 63)">
+      <path fill="#83bcf3" d="M0 26L74 0 25 36Z"/><path fill="#397ec3" d="M74 0L58 56 31 42Z"/><path fill="#2a5e95" d="M25 36L74 0 31 42 34 59Z"/><path fill="#a6d3ff" d="M31 42L42 48 34 59Z"/>
+    </g>
+    <text x="138" y="116" fill="#f5f9ff" font-size="61" letter-spacing="-2" font-weight="600">Rustotube</text>
+    <text x="47" y="163" fill="#bfcee2" font-size="21">A Rust browser for agents and people.</text>
+    <rect x="555" y="34" width="540" height="193" rx="14" fill="#101823" stroke="#3b4b61"/>
+    <circle cx="580" cy="62" r="5" fill="#72d7b1"/>
+    <text x="596" y="68" fill="#becfe4" font-size="16" font-weight="600">MCP  /  compact</text>
+    <text x="1070" y="68" fill="#88c4ff" font-size="16" text-anchor="end">Selenium web form</text>
+    <path stroke="#2b394a" d="M555 86h540"/>
+    <g font-family="Consolas, monospace" fill="#f0f4fe" font-size="16"><text x="578" y="115" fill="#869cba">v2</text>
+      <text x="578" y="142"><tspan fill="#89bffd">2.2</tspan> text Text input my-text <tspan fill="#72d7b1">test</tspan></text>
+      <text x="578" y="167"><tspan fill="#89bffd">2.9</tspan> checkbox Default checkbox my-check <tspan fill="#72d7b1">checked</tspan></text>
+    </g>
+    <text x="578" y="204" fill="#a1b6cf" font-size="16"><tspan fill="#72d7b1" font-weight="600">23 tokens</tspan> for the edit  ·  144 for a fresh snapshot</text>
+  </g>
+</svg>

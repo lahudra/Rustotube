@@ -200,6 +200,9 @@ impl Photos {
         self.requested = 0;
     }
     fn store(&mut self, entry: Entry) {
+        if let Some((old, _)) = self.cache.remove(&entry.id) {
+            self.used -= old.bytes();
+        }
         self.used += entry.bytes();
         while self.used > CACHE {
             let Some((&id, _)) = self.cache.iter().min_by_key(|(_, (_, age))| age) else {
@@ -495,6 +498,12 @@ mod tests {
                 }),
             });
         }
+        let old = p.used;
+        p.store(Entry {
+            id: 11,
+            bitmap: None,
+        });
+        assert_eq!(p.used, old - 512 * 512 * 4);
         assert_eq!(p.cache.len(), 6);
         assert!(p.used <= CACHE);
         p.reset();

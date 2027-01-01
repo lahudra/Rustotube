@@ -188,7 +188,9 @@ pub fn destination(input: &str, provider: Provider, query: &mut bool) -> Result<
     web(search.as_str(), None).map(Into::into)
 }
 
+use crate::engine::youtube::comments;
 pub enum Resource {
+    Comments(Option<comments::Batch>),
     Refresh(Option<Box<Document>>, Box<Program>),
     Page(Box<Document>, Option<Box<Program>>),
     Media(&'static str),
@@ -209,6 +211,7 @@ fn media_type(t: &str) -> Option<&'static str> {
 }
 // One worker, one pending navigation, one result. Replace stale work, never queue pages.
 enum Task {
+    Comments(comments::Cursor),
     Navigate(String, bool, i32),
     Click(Box<Program>),
     Verify(String, Option<String>, i32),
@@ -256,6 +259,10 @@ impl Loader {
                     generation = id;
                     let cancelled = || worker.epoch.load(Ordering::Acquire) != id;
                     let response = match task {
+                        Task::Comments(cursor) => Ok((
+                            String::new(),
+                            Resource::Comments(load_comments(cursor, cancelled)),
+                        )),
                         Task::Verify(url, answer, width) => {
                             verify::run(&url, answer, &mut manual, width, cancelled)
                         }
@@ -297,6 +304,9 @@ impl Loader {
     }
     pub fn verify(&self, url: &str, answer: Option<String>, width: i32) {
         self.submit(Task::Verify(url.into(), answer, width))
+    }
+    pub fn comments(&self, cursor: comments::Cursor) {
+        self.submit(Task::Comments(cursor))
     }
     pub fn click(&self, p: Box<Program>) {
         self.submit(Task::Click(p))
@@ -644,6 +654,30 @@ fn read_body(req: &Handle, limit: usize, active: impl Fn() -> Result<()>) -> Res
         body.extend_from_slice(&chunk[..n as usize]);
     }
     Ok(body)
+}
+// Read only, anonymous and pinned to the YouTube JSON endpoint. No replay on redirect.
+fn load_comments(
+    cursor: comments::Cursor,
+    cancelled: impl Fn() -> bool,
+) -> Option<comments::Batch> {
+    let active = || {
+        if cancelled() {
+            Err(String::new())
+        } else {
+            Ok(())
+        }
+    };
+    let endpoint = web(
+        "https://www.youtube.com/youtubei/v1/next?prettyPrint=false",
+        None,
+    )
+    .ok()?;
+    let reply = request(endpoint, Fetch::Player(cursor.body().as_bytes()), active).ok()?;
+    if reply.status != "200" || reply.mime != "application/json" {
+        return None;
+    }
+    let raw = read_body(&reply.req, 1024 * 1024, active).ok()?;
+    comments::parse(&raw)
 }
 // Only the media worker can request a player response. Never forward a POST on redirect.
 pub(crate) fn youtube_player(id: &str) -> Result<serde_json::Value> {
@@ -1139,7 +1173,7 @@ mod tests {
 #[cfg(test)]
 mod loopback {
     use super::*;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::thread;
 
@@ -1154,11 +1188,24 @@ mod loopback {
                 stream
                     .set_read_timeout(Some(Duration::from_secs(4)))
                     .unwrap();
-                let lines = BufReader::new(&stream)
+                // Closing with unread POST bytes can reset the socket on Windows, losing
+                // the 303 response when headers and body arrived in separate TCP packets.
+                let mut reader = BufReader::new(&stream);
+                let head = reader
+                    .by_ref()
                     .lines()
                     .map_while(std::result::Result::ok)
-                    .take_while(|s| !s.is_empty());
-                requests.push(lines.collect::<Vec<_>>().join("\n"));
+                    .take_while(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let size = head
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                    .map_or(0, |(_, v)| v.trim().parse::<usize>().unwrap());
+                assert!(size <= 64 * 1024);
+                reader.read_exact(&mut vec![0; size]).unwrap();
+                requests.push(head);
                 let _ = stream.write_all(&reply);
             }
             requests
@@ -1463,4 +1510,19 @@ pub(crate) fn agent(
         }
         _ => Err("Only HTML and text are supported".into()),
     }
+}
+// Optional network smoke test using a locally saved public page (never an account profile).
+#[test]
+#[ignore = "set RUSTOTUBE_WATCH_FIXTURE to the public HTML for jNQXAC9IVRw; needs YouTube"]
+fn public_comments_live() {
+    let source =
+        std::fs::read_to_string(std::env::var_os("RUSTOTUBE_WATCH_FIXTURE").unwrap()).unwrap();
+    let url = Url::parse("https://www.youtube.com/watch?v=jNQXAC9IVRw&hl=en").unwrap();
+    let mut doc = crate::engine::youtube::page(&url, &source, "200").unwrap();
+    let cursor = doc.discussion.as_mut().unwrap().begin(false).unwrap();
+    let batch = load_comments(cursor, || false).expect("no public comment response");
+    comments::append(&mut doc, Some(batch));
+    let count = doc.discussion.as_ref().unwrap().loaded;
+    println!("{count} public comments rendered");
+    assert!((1..=20).contains(&count));
 }

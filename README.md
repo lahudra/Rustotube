@@ -1,12 +1,22 @@
-# Rustotube
+<p align="center">
+  <img src="assets/overview.svg" width="100%" alt="Rustotube — Rust browser with a compact MCP interface for Windows" />
+</p>
 
-**A browser for agents and people on Windows 11 x64.** One Rust executable runs either a local MCP server with a live DOM or a desktop browser with a Russian interface. The two modes do not share a session.
-
-**0.15.1** · [Download Rustotube.exe](https://github.com/lahudra/Rustotube/releases/latest/download/Rustotube.exe) · [MCP config](mcp.example.json) · [Standalone HTML/CSS engine](https://github.com/lahudra/Rustotube-core)
+<p align="center">
+  <strong><a href="https://github.com/lahudra/Rustotube/releases/download/v0.15.2/Rustotube.exe">Download 0.15.2 · Windows 11 x64</a></strong> &nbsp; · &nbsp;
+  <a href="mcp.example.json">MCP config</a> &nbsp; · &nbsp;
+  <a href="#memory-and-performance">Benchmarks</a> &nbsp; · &nbsp;
+  <a href="#desktop-browser">Desktop</a> &nbsp; · &nbsp;
+  <a href="https://github.com/lahudra/Rustotube-core">Rust engine</a>
+</p>
 
 ## MCP: work with changes, not entire pages
 
-An agent can open a page, ask for just the buttons and links, fill several fields in one call, and get back **only the changed rows**. The server keeps two independent tabs in memory. You do not need to launch a desktop window, run a debugging port or grant access to personal accounts.
+**One executable, two isolated sessions.** Start Rustotube with `--mcp --compact` to read public pages and operate forms without a desktop window. Start it without flags to browse yourself. An agent never inherits your browser profile.
+
+| Inspect | Act | Hand off |
+|:---|:---|:---|
+| Request just the controls, matching text or CSS results across two tabs. | Batch up to eight steps. Read changed rows instead of the whole page. | Let the user handle a private task in a separate window. Get status, not credentials. |
 
 Run one process per client. The server uses newline-delimited JSON-RPC over **stdio**; it does not open a listening port, control your desktop tabs or share their sign-in state. Network access is denied until exact host names are explicitly allowed. Start with [mcp.example.json](mcp.example.json) and update the path:
 
@@ -41,9 +51,11 @@ handoff  {"op":"status"}
 
 `open` uses the current page or an explicit `url` (e.g. `{"op":"open","url":"https://example.org/register"}`). The same exact HTTPS `--allow` list applies. Only the path and origin are opened, **not** the query, fragment, filled form or any session data. A user must approve the address locally before the page loads. Use a public entry point, not a one-time link. Only one manual window can be pending per MCP session. Pending form proposals are cleared.
 
-The user checks the origin, completes the step in Rustotube and clicks **Готово** or **Отмена**. Status is `idle`, `pending`, `declined`, `closed`, `failed` or `user_done` (self-reported, not proof of authentication). Wait for the user rather than polling continuously. The window uses a temporary WebView2 profile, does not access desktop profiles, and closes when the user finishes. Same-origin navigation is supported on ordinary sites; some federated logins will not work. **No passwords, cookies, screenshots or signed-in DOM are returned.** The agent can continue public tasks but cannot act in the authenticated session. The window and MCP server together sampled 197.61 MiB on Selenium's form. The window checks a separate 300 MiB budget for itself and its WebView2 processes.
+The user checks the origin, completes the step in Rustotube and clicks **Готово** or **Отмена**. Status is `idle`, `pending`, `declined`, `closed`, `failed` or `user_done` (self-reported, not proof of authentication). Wait for the user rather than polling continuously. The window uses a temporary WebView2 profile, does not access desktop profiles, and closes when the user finishes. Same-origin navigation is supported on ordinary sites; some federated logins will not work. **No passwords, cookies, screenshots or signed-in DOM are returned.** The agent can continue public tasks but cannot act in the authenticated session. On v0.15.1, the window and MCP server together sampled 197.61 MiB on Selenium's form. The window checks a separate 300 MiB budget for itself and its WebView2 processes.
 
-**Try a form without sending it.** Add `--allow=www.selenium.dev` and call the tools with these arguments, in order:
+### Try a form without sending it
+
+Add `--allow=www.selenium.dev` and call the tools with these arguments, in order:
 
 ```text
 browse   {"op":"open","url":"https://www.selenium.dev/selenium/web/web-form.html","actions":true}
@@ -62,20 +74,34 @@ MCP requires HTTPS on its standard port and does not follow redirects. POST requ
 
 ## Memory and performance
 
-Windows 11 x64, v0.15.1 release build, **4,498,944 bytes**. Samples from `tools/measure.ps1` include the browser **and** its live descendants. These are snapshots, not peak or guaranteed numbers.
+Windows 11 x64, v0.15.2 release build, **4,539,904 bytes**. The first four `tools/measure.ps1` samples include the browser **and** its live descendants. These are snapshots, not peak or guaranteed numbers.
 
 | Workload | Delay | Processes | Working set | Private commit |
 |---|---:|---:|---:|---:|
-| Start page | 1.8 s | 1 | 12.09 MiB | 2.04 MiB |
-| example.org | 3.3 s | 2 | 37.31 MiB | 13.66 MiB |
-| Local H.264, 3840×2160 at 24 fps | 5.9 s | 2 | 120.36 MiB | 223.22 MiB |
-| Gmail sign-in | 7.5 s | 9 | 254.78 MiB | 182.19 MiB |
+| Start page | 1.8 s | 1 | 12.11 MiB | 2.04 MiB |
+| example.org | 3.3 s | 2 | 37.71 MiB | 13.53 MiB |
+| Local H.264, 3840×2160 at 24 fps | 5.9 s | 2 | 120.7 MiB | 223.34 MiB |
+| Gmail sign-in | 7.5 s | 10 | 272.84 MiB | 197.21 MiB |
+| YouTube watch page, before scrolling | 4.7 s | 1 | 30.39 MiB | 12.85 MiB |
+| Same page, after loading public comments | after scroll | 1 | 31.73 MiB | 14.21 MiB |
+| Google results with AI Overview | after page update | 11 | 374.38 MiB | 315.87 MiB |
+| Official mobile discussion panel, signed out | ~11 s | 9 | 265.98 MiB | 234.81 MiB |
+
+The last four rows use separate process-tree samples in clean Windows profile folders. The native YouTube pair and Google Search were measured on the 0.15.2 candidate before the mobile discussion change; the other samples use the published build. The [watch page](https://www.youtube.com/watch?v=jNQXAC9IVRw&hl=en) was **not playing**. The 1.34 MiB difference includes other changes on the page, not just comments. Google used a temporary panel for `rust programming language`. Site responses and memory use vary.
 
 The local file is a silent synthetic H.264 test pattern, not a YouTube stream. Gmail was measured at the Google login form, not in a signed-in inbox. An account panel starts additional WebView2 processes; the home page does not.
 
 **Budget design.** The idle target is at most 40 MiB and the video target is at most 350 MiB of resident memory. Windows working-set caps are requested and verified for the main process (40 MiB), up to three script workers (20 MiB each), and a single decoder (244 MiB). This totals 344 MiB in the native path. Worker jobs additionally cap private commit at 32 MiB per script process and 316 MiB for the media process. The native player stops at a sampled combined working set of 350 MiB. There is no periodic trimming loop.
 
-The WebView2 panel does not run alongside the native decoder. Rustotube requests low memory use, sets quotas on eligible WebView2 processes and checks working set and private commit every 500 ms. Temporary Google search, verification and guest video panels close above 350 MiB. Persistent profiles close after four consecutive samples above 384 MiB or one above 400 MiB. Some child processes deny quota changes. Sampling cannot prevent all transient overshoots. Working sets can count shared pages more than once and exclude dedicated GPU memory. **There is no universal 350 MiB cap on all system allocations.**
+**What happens under memory pressure?** Opening an interactive panel releases the native decoder first. The panel checks the host and its WebView2 processes every 500 ms. Process handles are reused until the list changes, with a periodic reconciliation.
+
+| Panel | Close above |
+|:---|---:|
+| Google Search, account & site profiles, YouTube player | **400 MiB** |
+| Separate verification panel | 350 MiB |
+| MCP human handoff (window and its WebView2 processes) | 300 MiB |
+
+These are **sampled shutdown thresholds**, not OS-wide guarantees. The checks consider both working set and private commit. Some processes deny quota changes. Transient spikes can exceed a threshold, shared pages can count twice, and dedicated GPU memory is not included.
 
 ### Reproduce the checks
 
@@ -92,7 +118,7 @@ ffmpeg -f lavfi -i testsrc2=size=3840x2160:rate=24 -t 14 -c:v libx264 -preset ul
 .\tools\measure.ps1 .\Rustotube.exe (Resolve-Path target\fixture12.mp4).Path 5900
 ```
 
-The local test run passed 129 tests plus the two isolated JavaScript worker checks. Historical 0.11 screenshots: [Acid3: 95/100](assets/a3-11.png) and [HTML5test: 321/588](assets/html-11.png). These are partial compatibility results, not fresh 0.15 scores. They do not certify rendering accuracy or API completeness.
+The local test run passed 134 offline tests, one opt-in YouTube comment test and two isolated JavaScript worker checks. Historical 0.11 screenshots: [Acid3: 95/100](assets/a3-11.png) and [HTML5test: 321/588](assets/html-11.png). These are partial compatibility results, not fresh 0.15 scores. They do not certify rendering accuracy or API completeness.
 
 <details><summary>Earlier performance screenshot</summary>
 
@@ -157,6 +183,12 @@ There are no default pins. The five optional shortcuts are stored as **plain nam
 
 ### YouTube and media
 
+**Choose a language.** On a native YouTube page select **… → YouTube · English** or **YouTube · Русский**. The language follows in-site links; `?hl=en` also works for direct entry. Page titles and comments stay in the language their authors used.
+
+**Read only when you scroll.** A native watch page keeps a small cursor, not the full discussion. Scrolling near the description requests up to 20 public comments. Choose **Show more comments** for another batch, up to 60 per page. Initials are drawn locally. No comment avatars, reply trees or signed-in cookies are fetched by the preview. This relies on a changing YouTube response format; some videos have no accessible discussion.
+
+**Write as yourself.** Select **Add a comment on YouTube ↗**. Rustotube stops native playback and opens the official mobile watch page in the Google profile (temporary in a private tab). This writing panel mutes playback and blocks video CDN streams and recommendation thumbnails. Scroll down and open the comments there to post. YouTube controls sign-in, permissions and moderation. The preview does not post on your behalf or automatically refresh.
+
 - The native YouTube view reads public HTML and metadata. It shows search, topics, available thumbnails, a guest library, a watch page and related videos. It does not invent a personalized feed when YouTube supplies none. Guest history, subscriptions and saved videos are local to the window.
 - Selecting a result requests playback in the page, not in an external application. The native player uses bounded range reads, one decoder at a time, a dark translucent control strip, an in-window mini-player, 0.25–2× playback speed and SRT/VTT captions. Auto quality favors up to 1080p. Drag the slider next to the speaker to set native volume (default 35%, saved across videos and restarts). Explicit choices depend on available tracks and codecs, up to 2160p. No DRM or signature deciphering is implemented.
 - Interrupted HTTP reads get up to two retries at the missing byte. The native YouTube player attempts to resynchronize stalled playback and can retry with a compatible track. On HTTP 403 or exhausted decoder recovery, a user-started foreground watch page can switch to the official player at the last reported position. YouTube may require another click to play. The official privacy-enhanced iframe occupies the poster area; YouTube controls the stream, quality, captions and ads. Close the panel to return. Embedding may be restricted by the publisher, region or account requirements. Native mini-player and filter settings do not control this iframe.
@@ -176,6 +208,7 @@ WebView2 manages cookie encryption using Windows protection. Rustotube does not 
 - Up to 128 recent queries are stored in `%LOCALAPPDATA%\Rustotube\queries.dpapi`, not a full browsing log. The list is loaded on demand. Use the arrow keys and Enter or remove an individual entry with ×. Deleting a suggestion does not erase a tab's Back list or provider records.
 - A private tab does not load or save search history, personal shortcuts, passwords or durable site profiles. Its guest YouTube list and search preference are separate. Temporary panels use InPrivate; closing the panel or switching tabs ends that panel session. This does not hide your IP, erase OS traces or prevent websites from recording requests.
 - **Two separate password features.** The WebView2 runtime can offer to save a sign-in in a durable panel. Availability depends on the runtime, policy and site. Rustotube does not monitor password keystrokes or copy those passwords. The main menu’s **Пароли** item opens a separate on-demand vault for manual entries in `logins.dpapi`. It does not auto-fill pages or export WebView2 records.
+- If Windows Hello is configured and available, Rustotube asks for verification before showing or exporting a local vault password. This is an extra UI check, not another encryption layer. It does not apply to the separate WebView2 password manager.
 - The local vault imports UTF-8 CSV with `url,username,password` columns, including common Chrome and Firefox formats, and exports `name,url,username,password,note`. It stores HTTPS origins, not URL paths, notes or browser metadata. Unsupported entries are skipped; existing origin/username pairs are not overwritten. Limit: 2,000 records and 2 MiB. **Exports are plaintext.** Transfer directly to a password importer, never open untrusted CSV in a spreadsheet, and remove it when done.
 - Windows DPAPI protects the two `.dpapi` files for the current Windows user. It is **not a defense against malware running as that user**, a stolen unlocked session, or access to an exported CSV. Neither file is available to MCP.
 
