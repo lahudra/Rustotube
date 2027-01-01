@@ -66,13 +66,26 @@ impl Browser {
             if m.is_null() {
                 return;
             }
+            let icons =
+                Provider::ALL.map(|provider| ProviderImage::new(provider, self.screen.px(18)));
             for (i, p) in Provider::ALL.iter().enumerate() {
+                let active = self.engine() == *p;
+                let label = format!("{}\t{}", p.label(), if active { "✓" } else { " " });
                 AppendMenuW(
                     m,
-                    MF_STRING | if self.engine() == *p { MF_CHECKED } else { 0 },
+                    MF_STRING | if active { MF_CHECKED } else { 0 },
                     i + 1,
-                    wide(p.label()).as_ptr(),
+                    wide(&label).as_ptr(),
                 );
+                if let Some(image) = &icons[i] {
+                    let info = MENUITEMINFOW {
+                        cbSize: size_of::<MENUITEMINFOW>() as _,
+                        fMask: MIIM_BITMAP,
+                        hbmpItem: image.bitmap(),
+                        ..Default::default()
+                    };
+                    SetMenuItemInfoW(m, i as u32, 1, &info);
+                }
             }
             ClientToScreen(self.hwnd, &mut pt);
             let id = TrackPopupMenu(

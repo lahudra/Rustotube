@@ -145,6 +145,55 @@ impl Drop for Fonts {
     }
 }
 
+// The start page and taskbar share the same multi-resolution icon resource.
+// Own one appropriately sized frame for the lifetime of the start page.
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DI_NORMAL, DestroyIcon, DrawIconEx, HICON, IMAGE_ICON, LoadImageW,
+};
+pub(super) struct BrandIcon(HICON);
+impl BrandIcon {
+    pub(super) fn load() -> Self {
+        unsafe {
+            let size = windows_sys::Win32::UI::HiDpi::GetDpiForSystem() as i32 * 64 / 96;
+            Self::sized(size)
+        }
+    }
+    fn sized(size: i32) -> Self {
+        unsafe {
+            let module =
+                windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
+            Self(LoadImageW(
+                module,
+                std::ptr::without_provenance(1),
+                IMAGE_ICON,
+                size,
+                size,
+                0,
+            ))
+        }
+    }
+}
+/// Keep the two handles alive until the window is destroyed. Windows uses
+/// different images for Alt+Tab, the caption, and the taskbar.
+pub(super) fn window_icons(hwnd: HWND) -> [BrandIcon; 2] {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    [(ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)].map(|(kind, metric)| unsafe {
+        let image = BrandIcon::sized(GetSystemMetrics(metric));
+        if !image.0.is_null() {
+            SendMessageW(hwnd, WM_SETICON, kind as usize, image.0 as isize);
+        }
+        image
+    })
+}
+impl Drop for BrandIcon {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                DestroyIcon(self.0);
+            }
+        }
+    }
+}
 pub struct Canvas<'a> {
     dc: HDC,
     pub fonts: &'a mut Fonts,
@@ -365,6 +414,11 @@ impl<'a> Canvas<'a> {
             Polygon(self.dc, points.as_ptr(), points.len() as i32);
         }
     }
+    pub(super) fn brand_icon(&self, icon: &BrandIcon, x: i32, y: i32, size: i32) {
+        unsafe {
+            DrawIconEx(self.dc, x, y, icon.0, size, size, 0, null_mut(), DI_NORMAL);
+        }
+    }
     pub fn point_font(&mut self, font: Font) {
         let f = self
             .fonts
@@ -548,4 +602,132 @@ pub fn offset(mut r: RECT, y: i32) -> RECT {
 }
 pub fn intersects(a: RECT, b: RECT) -> bool {
     a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+// The two bundled favicons are decoded locally. Both DuckDuckGo variants
+// advertise the same favicon. The full provider name stays in the UI.
+pub(super) struct ProviderImage(HBITMAP);
+impl Drop for ProviderImage {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteObject(self.0);
+        }
+    }
+}
+impl ProviderImage {
+    pub(super) fn bitmap(&self) -> HBITMAP {
+        self.0
+    }
+    pub(super) fn new(provider: crate::net::Provider, size: i32) -> Option<Self> {
+        use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
+        if !(1..=128).contains(&size) {
+            return None;
+        }
+        let png: &[u8] = match provider {
+            crate::net::Provider::Google => include_bytes!("../../assets/google.png"),
+            _ => include_bytes!("../../assets/duckduckgo.png"),
+        };
+        let src = Pixmap::decode_png(png).ok()?;
+        // Integrate 3×3 samples per pixel for small logos. A single point
+        // sample drops fine strokes on the bill and the white border.
+        let n = size as usize;
+        let side = (n * 3) as u32;
+        let mut dst = Pixmap::new(side, side)?;
+        let scale = side as f32 / src.width() as f32;
+        dst.draw_pixmap(
+            0,
+            0,
+            src.as_ref(),
+            &PixmapPaint {
+                quality: FilterQuality::Bicubic,
+                ..Default::default()
+            },
+            Transform::from_scale(scale, scale),
+            None,
+        );
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as _,
+                biWidth: size,
+                biHeight: -size,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        unsafe {
+            let mut bits = null_mut();
+            let bitmap =
+                CreateDIBSection(null_mut(), &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if bitmap.is_null() {
+                return None;
+            }
+            let image = Self(bitmap);
+            if bits.is_null() {
+                return None;
+            }
+            let pixels = std::slice::from_raw_parts_mut(bits.cast::<[u8; 4]>(), n * n);
+            for (i, target) in pixels.iter_mut().enumerate() {
+                let start = (i / n * 3 * side as usize) + (i % n) * 3;
+                let mut sum = [4u16; 4];
+                for row in 0..3 {
+                    let offset = start + row * side as usize;
+                    for pixel in &dst.pixels()[offset..offset + 3] {
+                        sum[0] += pixel.blue() as u16;
+                        sum[1] += pixel.green() as u16;
+                        sum[2] += pixel.red() as u16;
+                        sum[3] += pixel.alpha() as u16;
+                    }
+                }
+                *target = sum.map(|v| (v / 9) as u8);
+            }
+            Some(image)
+        }
+    }
+}
+impl Canvas<'_> {
+    pub(super) fn provider(&self, p: crate::net::Provider, x: i32, y: i32, size: i32) {
+        // System-DPI-aware process: at most two small rasters per provider.
+        thread_local! {static LOGOS: std::cell::RefCell<Vec<(bool,i32,ProviderImage)>>=const{std::cell::RefCell::new(Vec::new())};}
+        LOGOS.with_borrow_mut(|cache| unsafe {
+            let google = p == crate::net::Provider::Google;
+            let bitmap = if let Some((_, _, image)) =
+                cache.iter().find(|(g, s, _)| *g == google && *s == size)
+            {
+                image.bitmap()
+            } else {
+                let Some(image) = ProviderImage::new(p, size) else {
+                    return;
+                };
+                let bitmap = image.bitmap();
+                cache.push((google, size, image));
+                bitmap
+            };
+            let dc = CreateCompatibleDC(self.dc);
+            if !dc.is_null() {
+                let old = SelectObject(dc, bitmap);
+                GdiAlphaBlend(
+                    self.dc,
+                    x,
+                    y,
+                    size,
+                    size,
+                    dc,
+                    0,
+                    0,
+                    size,
+                    size,
+                    BLENDFUNCTION {
+                        BlendOp: AC_SRC_OVER as _,
+                        BlendFlags: 0,
+                        SourceConstantAlpha: 255,
+                        AlphaFormat: AC_SRC_ALPHA as _,
+                    },
+                );
+                SelectObject(dc, old);
+                DeleteDC(dc);
+            }
+        });
+    }
 }

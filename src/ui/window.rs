@@ -192,6 +192,14 @@ impl Browser {
         self.redraw();
         true
     }
+    fn press_caption(&mut self, a: Action) {
+        self.caption_pressed = a;
+        self.hover = a;
+        self.dirty(self.screen.area(a));
+        unsafe {
+            SetCapture(self.hwnd);
+        }
+    }
     fn event(&mut self, msg: u32, wp: usize, lp: isize) -> Option<isize> {
         let x = lp as i16 as i32;
         let y = (lp >> 16) as i16 as i32;
@@ -230,10 +238,50 @@ impl Browser {
                         return Some(edge as isize);
                     }
                 }
+                // Windows 11 exposes Snap Layouts for a nonclient maximize target.
+                if inside(s.area(Action::Maximize), x, y) {
+                    return Some(HTMAXBUTTON as isize);
+                }
                 if y < s.px(56) && self.hit(x, y) == Action::None {
                     return Some(HTCAPTION as isize);
                 }
                 return Some(HTCLIENT as isize);
+            }
+            WM_NCMOUSEMOVE if wp == HTMAXBUTTON as usize => {
+                let mut pos = POINT { x, y };
+                unsafe {
+                    ScreenToClient(self.hwnd, &mut pos);
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE | TME_NONCLIENT,
+                        hwndTrack: self.hwnd,
+                        ..Default::default()
+                    };
+                    TrackMouseEvent(&mut track);
+                }
+                self.motion(pos.x, pos.y);
+                return None;
+            }
+            WM_NCMOUSELEAVE if self.hover == Action::Maximize => {
+                self.motion(-1, -1);
+                return None;
+            }
+            WM_NCLBUTTONDOWN if wp == HTMAXBUTTON as usize => self.press_caption(Action::Maximize),
+            WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE
+                if self.caption_pressed != Action::None =>
+            {
+                let a = std::mem::take(&mut self.caption_pressed);
+                let run = msg == WM_LBUTTONUP && self.hit(x, y) == a;
+                if msg != WM_CAPTURECHANGED {
+                    unsafe {
+                        ReleaseCapture();
+                    }
+                }
+                self.hover = Action::None;
+                self.dirty(self.screen.area(a));
+                if run {
+                    self.act(a)
+                }
             }
             net::READY => self.ready(),
             photos::DONE => self.photo_ready(),
@@ -264,7 +312,12 @@ impl Browser {
                 let delta = (wp >> 16) as i16 as i32;
                 if down(VK_CONTROL) {
                     self.zoom(delta.signum() * 10)
-                } else if self.video_search() && self.rail_scroll(x, y, delta) {
+                } else if self
+                    .challenge
+                    .as_ref()
+                    .is_some_and(|view| view.feed_wheel(POINT { x, y }, delta))
+                    || self.video_search() && self.rail_scroll(x, y, delta)
+                {
                     return Some(0);
                 } else if self.page.is_some() {
                     self.wheel(-self.screen.px(96) * delta / 120)
@@ -276,6 +329,11 @@ impl Browser {
                 }
             }
             WM_LBUTTONDOWN => {
+                let hit = self.hit(x, y);
+                if matches!(hit, Action::Close | Action::Minimize | Action::Maximize) {
+                    self.press_caption(hit);
+                    return Some(0);
+                }
                 if self.suggestion_click(x, y) {
                     return Some(0);
                 }
@@ -438,6 +496,15 @@ impl Browser {
                 self.reveal_controls();
                 return None;
             }
+            WM_ACTIVATE => {
+                self.dirty(rect(
+                    self.screen.w - self.screen.px(138),
+                    0,
+                    self.screen.px(138),
+                    self.screen.px(60),
+                ));
+                return None;
+            }
             WM_SETCURSOR if self.pointer_hidden() => {
                 unsafe {
                     SetCursor(null_mut());
@@ -469,7 +536,11 @@ impl Browser {
                         {
                             IDC_IBEAM
                         }
-                        Action::None | Action::Track => IDC_ARROW,
+                        Action::None
+                        | Action::Track
+                        | Action::Minimize
+                        | Action::Maximize
+                        | Action::Close => IDC_ARROW,
                         Action::Address | Action::Search => IDC_IBEAM,
                         _ => IDC_HAND,
                     };
@@ -581,6 +652,7 @@ pub fn run() {
             );
             return;
         }
+        let _icons = window_icons(hwnd);
         use windows_sys::Win32::Graphics::Dwm::*;
         let corner = DWMWCP_ROUND;
         DwmSetWindowAttribute(

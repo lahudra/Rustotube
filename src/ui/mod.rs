@@ -163,6 +163,7 @@ struct Browser {
     scroll: i32,
     zoom: i32,
     hover: Action,
+    caption_pressed: Action,
     drag: Option<i32>,
     selection: Option<(u32, u32)>,
     selecting: Option<(u32, Action)>,
@@ -293,6 +294,7 @@ impl Browser {
             scroll: 0,
             zoom: 100,
             hover: Action::None,
+            caption_pressed: Action::None,
             drag: None,
             selection: None,
             selecting: None,
@@ -595,6 +597,10 @@ impl Browser {
                         self.travel_to_account(u, purpose);
                         return;
                     }
+                    if let Some(clip) = challenge::shorts_url(&url) {
+                        self.show_shorts(clip);
+                        return;
+                    }
                     self.attach(program);
                     self.history[self.index].url = url;
                     self.sync_address();
@@ -615,7 +621,8 @@ impl Browser {
                             .is_some_and(|name| {
                                 matches!(
                                     name,
-                                    "Google"
+                                    net::COMPAT
+                                        | "Google"
                                         | "reCAPTCHA"
                                         | "hCaptcha"
                                         | "Cloudflare Turnstile"
@@ -673,7 +680,15 @@ impl Browser {
         if self.embedded() && d != 0
             || d == -1 && self.challenge.as_ref().is_some_and(|v| v.back_exits())
         {
+            let back_to_history = self.index > 0
+                && self.has_challenge()
+                && (self.challenge.as_ref().is_some_and(|v| v.temporary_app())
+                    || self.page.as_ref().and_then(|d| d.widget.as_deref())
+                        == Some(challenge::SHORTS));
             self.close_challenge();
+            if back_to_history {
+                self.travel(-1);
+            }
             return;
         }
         if let Some(view) = &self.challenge {
@@ -697,6 +712,23 @@ impl Browser {
         self.index = i;
         self.tabs[self.active].stopped = false;
         self.open(same)
+    }
+    fn show_shorts(&mut self, clip: url::Url) {
+        self.history[self.index].url = clip.to_string();
+        self.sync_address();
+        let mut doc = Document::message(
+            challenge::SHORTS,
+            if clip.query_pairs().any(|(k, v)| k == "hl" && v == "en") {
+                "Use the mouse wheel or ↑ / ↓ to change videos in the official Shorts feed."
+            } else {
+                "Листайте ролики колёсиком или стрелками ↑ / ↓ в официальной ленте YouTube."
+            },
+        );
+        doc.widget = Some(challenge::SHORTS.to_owned());
+        self.show_doc(doc, false);
+        if self.auto_challenge && self.javascript && self.images && self.player.is_none() {
+            self.start_challenge();
+        }
     }
     fn open(&mut self, jump: bool) {
         self.suggestions = Default::default();
@@ -773,6 +805,10 @@ impl Browser {
             challenge::account_target(self.url()).filter(|(u, _)| net::google_account(u))
         {
             self.travel_to_account(u, purpose);
+            return;
+        }
+        if let Some(clip) = challenge::shorts_url(self.url()) {
+            self.show_shorts(clip);
             return;
         }
         if self.tabs[self.active].stopped {
@@ -1077,9 +1113,7 @@ impl Browser {
             for a in [now, old] {
                 match a {
                     Action::None => {}
-                    Action::Close | Action::Maximize | Action::Minimize => {
-                        self.dirty(rect(s.w - s.px(84), 0, s.px(84), s.px(54)))
-                    }
+                    Action::Close | Action::Maximize | Action::Minimize => self.dirty(s.area(a)),
                     Action::Challenge
                     | Action::SignIn
                     | Action::OfficialVideo
@@ -1364,15 +1398,14 @@ impl Browser {
                     wide(s).as_ptr(),
                 );
             };
-            if self.challenge.is_none() && self.url().starts_with("https://") {
-                add(
-                    17,
-                    if self.incognito() {
-                        "Открыть во временной панели"
-                    } else {
-                        "Открыть с профилем сайта"
-                    },
-                );
+            if self.can_try_app() {
+                add(23, "Открыть в интерактивном режиме");
+            }
+            if !self.incognito()
+                && self.url().starts_with("https://")
+                && self.challenge.as_ref().is_none_or(|v| v.temporary_app())
+            {
+                add(17, "Открыть с профилем сайта");
             }
             if !self.incognito() {
                 add(16, "Добавить на стартовую страницу…\tCtrl+D");
@@ -1428,9 +1461,9 @@ impl Browser {
             add(
                 14,
                 if self.auto_challenge {
-                    "CAPTCHA · WebView2: автоматически"
+                    "Интерактивные сайты и CAPTCHA: авто"
                 } else {
-                    "CAPTCHA · WebView2: по нажатию"
+                    "Интерактивные сайты и CAPTCHA: вручную"
                 },
             );
             if self.challenge.is_some() || self.has_challenge() {
@@ -1438,6 +1471,8 @@ impl Browser {
                     15,
                     if self.challenge.is_some() {
                         "Закрыть панель"
+                    } else if self.app_shell() {
+                        "Открыть в интерактивном режиме"
                     } else {
                         "Открыть проверку внутри вкладки"
                     },
@@ -1465,6 +1500,7 @@ impl Browser {
             }
             self.photo_ready();
             match id {
+                23 => self.try_app(),
                 17 => self.open_profile(),
                 18 => self.add_tab(true),
                 19 => self.pick_engine(false),
@@ -1496,6 +1532,9 @@ impl Browser {
                 10 => self.select_file(),
                 11 => {
                     self.javascript = !self.javascript;
+                    if self.challenge.as_ref().is_some_and(|v| v.temporary_app()) {
+                        self.close_challenge();
+                    }
                     if !self.home() && !self.current_media() {
                         self.travel(0);
                     }
@@ -1630,6 +1669,9 @@ impl Browser {
             show_history: self.pins_obscured(),
             home,
             hover: self.hover,
+            pressed: self.caption_pressed,
+            maximized: unsafe { IsZoomed(self.hwnd) != 0 },
+            active_window: unsafe { GetActiveWindow() == self.hwnd },
             focus: if self.address == f {
                 Action::Address
             } else if f == self.search {
@@ -2037,7 +2079,11 @@ impl Browser {
                         );
                         c.text(
                             button,
-                            &if provider == "Google" {
+                            &if provider == net::COMPAT {
+                                "Открыть интерактивную страницу  →".to_owned()
+                            } else if provider == challenge::SHORTS {
+                                "YouTube Shorts  →".to_owned()
+                            } else if provider == "Google" {
                                 "Google  ·  Показать результаты  →".to_owned()
                             } else {
                                 format!("{provider}  ·  Открыть проверку  →")

@@ -4,6 +4,7 @@ use super::{chrome::Screen, draw::*};
 use windows_sys::Win32::Foundation::RECT;
 pub struct Glass {
     palette: [u32; 7],
+    mark: BrandIcon,
 }
 fn smooth(t: f32) -> f32 {
     let t = t.clamp(0., 1.);
@@ -12,6 +13,7 @@ fn smooth(t: f32) -> f32 {
 impl Glass {
     pub fn new(dark: bool) -> Self {
         Self {
+            mark: BrandIcon::load(),
             palette: if dark {
                 [
                     0x111419, 0xc8d6e9, 0x283444, 0x222e3e, 0x1c2736, 0x17202c, 0x0e141e,
@@ -186,34 +188,16 @@ impl Glass {
             c.image(rect(r.left, y, w, end - y), w, end - y, &buf)
         }
     }
-    pub fn bar(g: Option<&Self>, c: &Canvas, s: Screen, r: RECT, dark: bool) {
+    pub fn bar(g: Option<&Self>, c: &Canvas, r: RECT, dark: bool) {
         let base = if dark {
             0x17191e
         } else {
             g.map_or(0xf6f6f7, |g| mix(g.palette[0], WHITE, 0.38))
         };
         c.fill(r, base);
-        if r.right < s.w - s.px(84) {
-            return;
-        }
-        Self::patch(
-            c,
-            rect(s.w - s.px(84), s.px(20), s.px(84), s.px(20)),
-            |x, y| {
-                let lights = [(24, 0xff5f57), (68, 0xffbd2e), (46, 0x28c840)];
-
-                for (cx, color) in lights {
-                    let dx = x as f32 + 0.5 - (s.w - s.px(cx)) as f32;
-                    let dy = y as f32 + 0.5 - s.px(30) as f32;
-                    let d = dx.hypot(dy) - s.px(9) as f32;
-                    if d < 0.5 {
-                        let edge = mix(color, 0x442434, 0.18 * (1.4 + d).clamp(0., 1.));
-                        return mix(base, edge, 0.5 - d);
-                    }
-                }
-                base
-            },
-        )
+    }
+    pub(super) fn mark(&self, c: &Canvas, x: i32, y: i32, size: i32) {
+        c.brand_icon(&self.mark, x, y, size);
     }
     pub fn shape(&self, c: &Canvas, s: Screen, r: RECT, rad: i32, tint: u32, alpha: f32) {
         let (cx, cy) = (

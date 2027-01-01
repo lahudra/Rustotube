@@ -26,6 +26,8 @@ use windows_sys::{
 };
 
 pub const READY: u32 = WM_APP + 1;
+mod compatibility;
+pub const COMPAT: &str = "Interactive";
 pub const HOME: &str = "rustotube:home";
 pub const GUIDE: &str = "rustotube:guide";
 pub const MAX_URL: usize = 8192;
@@ -749,8 +751,76 @@ pub fn google_account(url: &Url) -> bool {
         && url.username().is_empty()
         && url.password().is_none()
 }
+// Never issue a speculative native GET for a Steam sign-in step: it can
+// contain one-use state and still render an otherwise readable footer.
+pub(crate) fn steam_login(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(
+            url.domain(),
+            Some(
+                "steamcommunity.com"
+                    | "www.steamcommunity.com"
+                    | "store.steampowered.com"
+                    | "login.steampowered.com"
+            )
+        )
+        && matches!(
+            url.path().split('/').nth(1),
+            Some("oauth" | "openid" | "login")
+        )
+}
+fn steam_entry(url: Url) -> Response {
+    let mut doc = Document::message(
+        "Steam",
+        "Для входа откройте официальную страницу Steam в интерактивном режиме.",
+    );
+    doc.widget = Some(COMPAT.into());
+    Ok((url.into(), Resource::page(doc, None)))
+}
+// The FACEIT home route is an app shell. Avoid downloading and parsing it
+// twice before the interactive view starts. Keep unrelated paths native.
+fn faceit_home(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(url.domain(), Some("www.faceit.com" | "faceit.com"))
+        && matches!(url.path().trim_end_matches('/'), "" | "/en" | "/ru")
+}
+#[test]
+fn faceit_home_only_skips_the_redundant_native_load() {
+    for path in [
+        "https://www.faceit.com/en",
+        "https://faceit.com/ru/",
+        "https://www.faceit.com/",
+    ] {
+        assert!(faceit_home(&Url::parse(path).unwrap()));
+    }
+    for path in [
+        "http://faceit.com/en",
+        "https://www.faceit.com:8080/en",
+        "https://faceit.com.example.org/en",
+        "https://faceit.com/manual.pdf",
+    ] {
+        assert!(!faceit_home(&Url::parse(path).unwrap()));
+    }
+}
 fn navigate(s: &str, js: bool, width: i32, cancelled: impl Fn() -> bool) -> Response {
     let url = web(s, None)?;
+    if js && faceit_home(&url) {
+        let mut doc = Document::message(
+            "FACEIT",
+            "Для FACEIT нужен интерактивный режим. Для постоянного входа выберите «Открыть с профилем сайта» в меню браузера.",
+        );
+        doc.widget = Some(COMPAT.into());
+        return Ok((url.into(), Resource::page(doc, None)));
+    }
+    if steam_login(&url) {
+        return steam_entry(url);
+    }
     let start = Instant::now();
     let active = || {
         if cancelled() || start.elapsed() > Duration::from_secs(25) {
@@ -760,6 +830,9 @@ fn navigate(s: &str, js: bool, width: i32, cancelled: impl Fn() -> bool) -> Resp
         }
     };
     let response = request(url, Fetch::Page, active)?;
+    if steam_login(&response.url) {
+        return steam_entry(response.url);
+    }
     if google_account(&response.url) {
         return Ok((
             response.url.into(),
@@ -921,6 +994,24 @@ fn display(
     } else {
         render(source, url, program.as_deref(), &styles)
     };
+    if js
+        && !plain
+        && widget.is_none()
+        && status == "200"
+        && compatibility::needed(url, source, &doc)
+    {
+        // Do not retain an idle QuickJS child or start fetching native images behind the panel.
+        let mut page = Document::message(
+            if doc.title.is_empty() {
+                url.host_str().unwrap_or_default()
+            } else {
+                &doc.title
+            },
+            "Для этой страницы нужен интерактивный режим. Откройте её во временном профиле внутри вкладки.",
+        );
+        page.widget = Some(COMPAT.into());
+        return Ok((url.to_string(), Resource::page(page, None)));
+    }
     photos::prepare(&mut doc, url, Some(req), source);
     if let Some(p) = program.as_mut() {
         p.styles = styles;

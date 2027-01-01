@@ -146,13 +146,15 @@ fn same_verifier(origin: &url::Origin, host: &str) -> bool {
 }
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Purpose {
+    App,
+    SavedApp,
     Check,
     Search,
     Embed,
     YouTube,
     Discussion,
     Mail,
-    Site,
+    Handoff,
 }
 // Explicit addresses and the exact account host reached via navigation.
 pub(super) fn account_target(input: &str) -> Option<(Url, Purpose)> {
@@ -191,6 +193,31 @@ pub(super) fn account_target(input: &str) -> Option<(Url, Purpose)> {
     }
     Some((url, purpose))
 }
+pub(super) const SHORTS: &str = "YouTube Shorts";
+// Only official HTTPS feed URLs can opt into the Google profile. Preserve the
+// clip ID and locale; use the desktop feed so the page handles mouse wheels.
+pub(super) fn shorts_url(uri: &str) -> Option<Url> {
+    if !uri.contains("/shorts") {
+        return None;
+    }
+    let mut url = allowed(uri)?;
+    if !matches!(
+        url.domain()?,
+        "www.youtube.com" | "m.youtube.com" | "youtube.com"
+    ) {
+        return None;
+    }
+    let path = url.path().strip_suffix('/').unwrap_or(url.path());
+    if path != "/shorts"
+        && !path
+            .strip_prefix("/shorts/")
+            .is_some_and(crate::engine::youtube::valid)
+    {
+        return None;
+    }
+    url.set_host(Some("www.youtube.com")).ok()?;
+    Some(url)
+}
 const EMBED_HOST: &str = "player.rustotube.example";
 const EMBED_PAGE: &str = "https://player.rustotube.example/watch.html";
 // A private local document for the standard, privacy-enhanced YouTube iframe.
@@ -211,9 +238,15 @@ impl Purpose {
     fn profile(self) -> Option<&'static str> {
         match self {
             Self::YouTube | Self::Discussion | Self::Mail => Some("Google"),
-            Self::Site => Some("Sites"),
-            Self::Search | Self::Check | Self::Embed => None,
+            Self::SavedApp => Some("Sites"),
+            Self::Handoff | Self::App | Self::Search | Self::Check | Self::Embed => None,
         }
+    }
+    fn heavy(self) -> bool {
+        self.interactive() || matches!(self, Self::YouTube | Self::Discussion | Self::Mail)
+    }
+    fn interactive(self) -> bool {
+        matches!(self, Self::App | Self::SavedApp)
     }
     fn permits(self, origin: &url::Origin, uri: &str) -> bool {
         if self == Self::Embed {
@@ -227,7 +260,30 @@ impl Purpose {
         };
         let host = url.domain().unwrap_or_default();
         match self {
-            Self::Site | Self::Embed => false,
+            Self::Handoff | Self::Embed => false,
+            // Only the desktop interactive profile can navigate between sibling
+            // HTTPS hosts. The PSL includes private tenants (e.g. github.io).
+            Self::App | Self::SavedApp => {
+                let url::Origin::Tuple(scheme, url::Host::Domain(from), 443) = origin else {
+                    return false;
+                };
+                // FACEIT and its Steam OAuth redirects must remain in one controller.
+                // Don't grant cross-site navigation to arbitrary apps or MCP.
+                let steam_flow = matches!(
+                    from.as_str(),
+                    "faceit.com"
+                        | "www.faceit.com"
+                        | "accounts.faceit.com"
+                        | "steamcommunity.com"
+                        | "www.steamcommunity.com"
+                        | "store.steampowered.com"
+                        | "login.steampowered.com"
+                ) && net::steam_login(&url);
+                scheme == "https"
+                    && (steam_flow
+                        || psl::domain(from.as_bytes())
+                            .is_some_and(|domain| Some(domain) == psl::domain(host.as_bytes())))
+            }
             Self::Search | Self::Check => same_verifier(origin, host),
             Self::Mail | Self::YouTube | Self::Discussion if google_verification(host) => true,
             Self::YouTube | Self::Discussion => matches!(
@@ -259,6 +315,43 @@ fn youtube_return(url: &Url) -> Option<url::Origin> {
     )
     .then(|| target.origin())
 }
+#[derive(Default, Clone, Copy)]
+struct FeedWheel {
+    delta: i32,
+    last: Option<Instant>,
+}
+impl FeedWheel {
+    fn step(&mut self, delta: i32, now: Instant) -> Option<u16> {
+        if self
+            .last
+            .is_some_and(|t| now.duration_since(t).as_millis() < 340)
+        {
+            return None;
+        }
+        if self.delta.signum() != delta.signum() {
+            self.delta = 0;
+        }
+        self.delta += delta;
+        if self.delta.abs() < 120 {
+            return None;
+        }
+        self.delta = 0;
+        self.last = Some(now);
+        Some(if delta < 0 { VK_DOWN } else { VK_UP })
+    }
+}
+#[test]
+fn trackpad_deltas_make_single_feed_steps() {
+    let mut wheel = FeedWheel::default();
+    let now = Instant::now();
+    assert_eq!(wheel.step(-40, now), None);
+    assert_eq!(wheel.step(-80, now), Some(VK_DOWN));
+    assert_eq!(wheel.step(-120, now), None);
+    assert_eq!(
+        wheel.step(240, now + std::time::Duration::from_millis(400)),
+        Some(VK_UP)
+    );
+}
 pub(super) struct View {
     return_origin: RefCell<Option<url::Origin>>,
     purpose: Purpose,
@@ -279,8 +372,8 @@ pub(super) struct View {
     // Invalidate on WebView's process-list event. Only query resident bytes on ordinary ticks.
     processes: RefCell<Vec<std::os::windows::io::OwnedHandle>>,
     refresh: Cell<u8>,
-    usage: Cell<Usage>,
-    configured: RefCell<Vec<u32>>,
+    configured: RefCell<Vec<(u32, usize)>>,
+    wheel: Cell<FeedWheel>,
 }
 impl Drop for View {
     fn drop(&mut self) {
@@ -365,7 +458,7 @@ impl View {
             hwnd,
             original: url.clone(),
             purpose,
-            current: RefCell::new(if purpose == Purpose::Embed {
+            current: RefCell::new(if purpose == Purpose::Embed || purpose.interactive() {
                 url.to_string()
             } else {
                 url.origin().ascii_serialization()
@@ -382,8 +475,8 @@ impl View {
             profile: profile.clone(),
             processes: RefCell::default(),
             refresh: Cell::new(0),
-            usage: Cell::new(Usage::default()),
             configured: RefCell::new(Vec::new()),
+            wheel: Cell::default(),
         });
         // Weak references prevent a late asynchronous completion from reviving a
         // view after the user has closed it or switched tabs.
@@ -404,7 +497,12 @@ impl View {
         unsafe {
             let opts = CoreWebView2EnvironmentOptions::default();
             opts.set_exclusive_user_data_folder_access(purpose.persistent(private).is_none());
-            opts.set_additional_browser_arguments("--disable-gpu --disable-extensions --disable-features=SpareRendererForSitePerProcess,BackForwardCache --disable-gpu-shader-disk-cache --disk-cache-size=1048576 --media-cache-size=1048576 --js-flags=--optimize_for_size".into());
+            let flags = "--disable-gpu --disable-extensions --disable-features=SpareRendererForSitePerProcess,BackForwardCache --disable-gpu-shader-disk-cache --disk-cache-size=1048576 --media-cache-size=1048576 --js-flags=--optimize_for_size";
+            opts.set_additional_browser_arguments(if purpose.interactive() {
+                format!("{flags} --autoplay-policy=user-gesture-required")
+            } else {
+                flags.to_string()
+            });
             let env_options: ICoreWebView2EnvironmentOptions = opts.into();
             CreateCoreWebView2EnvironmentWithOptions(
                 PCWSTR::null(),
@@ -526,6 +624,51 @@ impl View {
                     })),
                     &mut token,
                 )?;
+            if self.purpose.interactive() {
+                if let Ok(profile) = web
+                    .cast::<ICoreWebView2_13>()
+                    .and_then(|view| view.Profile())
+                    .and_then(|p| p.cast::<ICoreWebView2Profile3>())
+                {
+                    let _ = profile.SetPreferredTrackingPreventionLevel(
+                        COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_STRICT,
+                    );
+                }
+                // Filter only these dedicated tracking endpoints, not every request.
+                // No scripts, headers or user data cross the profile boundary.
+                for pattern in [
+                    "https://www.googletagmanager.com/*",
+                    "https://www.google-analytics.com/*",
+                    "https://*.doubleclick.net/*",
+                    "https://*.googlesyndication.com/*",
+                    "https://connect.facebook.net/*/fbevents.js*",
+                    "https://*.hotjar.com/*",
+                    "https://*.clarity.ms/*",
+                ] {
+                    web.AddWebResourceRequestedFilter(
+                        &windows::core::HSTRING::from(pattern),
+                        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                    )?;
+                }
+                let env = web.cast::<ICoreWebView2_2>()?.Environment()?;
+                web.add_WebResourceRequested(
+                    &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                        if crate::ubo::enabled()
+                            && let Some(args) = args
+                        {
+                            let response = env.CreateWebResourceResponse(
+                                None,
+                                403,
+                                windows::core::w!("Tracker blocked"),
+                                windows::core::w!("Cache-Control: no-store"),
+                            )?;
+                            args.SetResponse(&response)?;
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )?;
+            }
             if self.purpose == Purpose::Discussion {
                 // This is a writing surface, not a second player. Never inspect requests,
                 // cookies, messages, the author identity or the comment itself.
@@ -558,6 +701,35 @@ impl View {
                 )?;
             }
             let origin = url.origin();
+            if self.purpose.interactive() || self.purpose == Purpose::YouTube {
+                // Includes history.pushState and same-document navigation, not subframes.
+                let weak = Rc::downgrade(self);
+                web.add_SourceChanged(
+                    &SourceChangedEventHandler::create(Box::new(move |web, _| {
+                        if let (Some(v), Some(web)) = (weak.upgrade(), web) {
+                            let mut raw = PWSTR::null();
+                            web.Source(&mut raw)?;
+                            let path = take_pwstr(raw);
+                            if v.purpose.permits(&v.original.origin(), &path) {
+                                if v.purpose.interactive() {
+                                    v.current.replace(path);
+                                } else if let Some(mut url) = allowed(&path) {
+                                    // Never show a canonicalized host in place of the actual origin.
+                                    if shorts_url(&path).is_some() {
+                                        url.set_query(None);
+                                        url.set_fragment(None);
+                                        v.current.replace(url.into());
+                                    } else {
+                                        v.current.replace(url.origin().ascii_serialization());
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )?;
+            }
             let weak = Rc::downgrade(self);
             web.add_NavigationStarting(
                 &NavigationStartingEventHandler::create(Box::new(move |_, args| {
@@ -593,8 +765,8 @@ impl View {
                         {
                             v.follow.replace(Some(uri.clone()));
                         }
-                        // User clicks can leave an anonymous search panel; never transfer a profile.
-                        if !ok && v.purpose == Purpose::Search {
+                        // Explicit external links leave a temporary panel without transferring its profile.
+                        if !ok && matches!(v.purpose, Purpose::Search | Purpose::App) {
                             let mut user = windows::core::BOOL::default();
                             if args.IsUserInitiated(&mut user).is_ok()
                                 && user.as_bool()
@@ -614,7 +786,9 @@ impl View {
                             {
                                 v.return_origin.replace(Some(target));
                             }
-                            v.current.replace(next.origin().ascii_serialization());
+                            if !v.purpose.interactive() {
+                                v.current.replace(next.origin().ascii_serialization());
+                            }
                             if !v.can_fullscreen() {
                                 v.fullscreen.set(Some(false));
                             }
@@ -640,7 +814,10 @@ impl View {
                             a.Uri(&mut uri)?;
                             let dest = take_pwstr(uri);
                             if allowed(&dest).is_some_and(|u| {
-                                v.purpose == Purpose::Search || net::google_account(&u)
+                                matches!(v.purpose, Purpose::Search | Purpose::App)
+                                    || (v.purpose == Purpose::SavedApp
+                                        && v.purpose.permits(&v.original.origin(), &dest))
+                                    || net::google_account(&u)
                             }) {
                                 v.follow.replace(Some(dest));
                             }
@@ -787,13 +964,24 @@ impl View {
                 url.as_str()
             };
             web.Navigate(&windows::core::HSTRING::from(initial))?;
-            c.SetIsVisible(true)
+            c.SetIsVisible(true)?;
+            if self.purpose == Purpose::YouTube
+                && shorts_url(url.as_str()).is_some()
+                && GetFocus() == self.hwnd
+            {
+                let _ = c.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            }
+            Ok(())
         }
     }
     fn can_fullscreen(&self) -> bool {
         self.purpose == Purpose::Embed
             || (self.purpose == Purpose::YouTube
-                && self.current.borrow().as_str() == "https://www.youtube.com")
+                && self
+                    .current
+                    .borrow()
+                    .strip_prefix("https://www.youtube.com")
+                    .is_some_and(|tail| tail.is_empty() || tail.starts_with("/shorts")))
     }
     pub fn resize(&self, s: Screen, frame: RECT, top: i32) {
         self.bounds.set(if self.purpose == Purpose::Embed {
@@ -833,6 +1021,15 @@ impl View {
             }
         }
     }
+    fn configure_quota(&self, pid: u32, budget: usize) {
+        let mut seen = self.configured.borrow_mut();
+        if seen.contains(&(pid, budget)) {
+            return;
+        }
+        seen.retain(|(p, _)| *p != pid);
+        cap_webview(pid, budget);
+        seen.push((pid, budget));
+    }
     fn sample(&self) -> WinResult<Usage> {
         use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
         let mut total = Usage::default();
@@ -846,6 +1043,7 @@ impl View {
                 };
                 let mut next = vec![];
                 let mut pids = Vec::new();
+                let mut renderers = Vec::new();
                 let env = c
                     .CoreWebView2()?
                     .cast::<ICoreWebView2_2>()?
@@ -870,20 +1068,36 @@ impl View {
                         continue;
                     }
                     pids.push(pid);
-                    let mut seen = self.configured.borrow_mut();
-                    if seen.len() < 128 && !seen.contains(&pid) {
-                        let mut kind = COREWEBVIEW2_PROCESS_KIND::default();
-                        if info.Kind(&mut kind).is_ok() {
-                            cap_webview(pid, kind, self.purpose);
-                            seen.push(pid)
-                        }
-                    }
                     // Query only processes reported by this private WebView2 environment.
                     let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
                     if !process.is_null() {
-                        next.push(OwnedHandle::from_raw_handle(process));
+                        let process = OwnedHandle::from_raw_handle(process);
+                        let mut kind = COREWEBVIEW2_PROCESS_KIND::default();
+                        if info.Kind(&mut kind).is_ok() {
+                            if kind == COREWEBVIEW2_PROCESS_KIND_RENDERER && self.purpose.heavy() {
+                                let mut usage = Usage::default();
+                                usage.add(process.as_raw_handle());
+                                renderers.push((pid, usage.private));
+                            } else if let Some(mib) = webview_budget(kind, self.purpose) {
+                                self.configure_quota(pid, mib);
+                            }
+                        }
+                        next.push(process);
                     }
                 }
+                // Reserve the largest quota for the active document, not every
+                // subframe. Re-evaluate on process changes, not on every tick.
+                let primary = renderers
+                    .iter()
+                    .max_by_key(|(_, bytes)| bytes)
+                    .map(|&(pid, _)| pid);
+                let count = renderers.len();
+                for (pid, _) in renderers {
+                    self.configure_quota(pid, renderer_budget(count, Some(pid) == primary));
+                }
+                self.configured
+                    .borrow_mut()
+                    .retain(|(p, _)| pids.contains(p));
                 self.processes.replace(next);
                 self.refresh.set(10);
             }
@@ -893,6 +1107,51 @@ impl View {
             }
         }
         Ok(total)
+    }
+    // WebView handles wheel events on its own surface. Some Win32 settings
+    // instead deliver them to the focused parent. Translate only those, only
+    // over the central video area, to YouTube's normal next/previous keys.
+    pub(super) fn feed_wheel(&self, mut point: POINT, delta: i32) -> bool {
+        if self.purpose != Purpose::YouTube || shorts_url(&self.current.borrow()).is_none() {
+            return false;
+        }
+        let bounds = self.bounds.get();
+        unsafe {
+            if ScreenToClient(self.hwnd, &mut point) == 0
+                || point.x < bounds.right / 4
+                || point.x >= bounds.right * 3 / 4
+                || point.y < bounds.top + 60
+                || point.y >= bounds.bottom
+            {
+                return false;
+            }
+            let mut child = self.hwnd;
+            for _ in 0..6 {
+                let next = ChildWindowFromPointEx(
+                    child,
+                    point,
+                    CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT,
+                );
+                if next.is_null() || next == child || IsChild(self.hwnd, next) == 0 {
+                    break;
+                }
+                MapWindowPoints(child, next, &mut point, 1);
+                child = next;
+            }
+            if child == self.hwnd {
+                return false;
+            }
+            let mut wheel = self.wheel.get();
+            let step = wheel.step(delta, Instant::now());
+            self.wheel.set(wheel);
+            if let Some(key) = step {
+                let scan = MapVirtualKeyW(key as u32, MAPVK_VK_TO_VSC);
+                let bits = 1 | (scan << 16) | 0x01000000;
+                PostMessageW(child, WM_KEYDOWN, key as usize, bits as isize);
+                PostMessageW(child, WM_KEYUP, key as usize, (bits | 0xc0000000) as isize);
+            }
+            true
+        }
     }
     pub fn touch(&self) {
         self.touched.set(Instant::now())
@@ -924,6 +1183,9 @@ impl View {
             _ => "Профиль на этом устройстве",
         }
         .into()
+    }
+    pub(super) fn temporary_app(&self) -> bool {
+        self.purpose == Purpose::App
     }
     pub fn back_exits(&self) -> bool {
         !self.show_strip()
@@ -972,19 +1234,44 @@ impl View {
         })
     }
 }
-// One-time resident-set quotas on the dedicated environment only. Some
+// Give a single document space for a hot JS heap. As cross-origin frames
+// appear, redistribute the renderer pool rather than reserving 128 MiB each.
+fn renderer_budget(count: usize, main: bool) -> usize {
+    let (active, secondary) = match count {
+        0 | 1 => (128, 0),
+        2 => (108, 36),
+        3 => (94, 30),
+        _ => (82, (78 / (count - 1)).max(12)),
+    };
+    if main { active } else { secondary }
+}
+#[test]
+fn hot_page_has_room_without_multiplying_the_quota() {
+    assert_eq!(renderer_budget(1, true), 128);
+    for n in 2..=7 {
+        assert!(renderer_budget(n, true) > renderer_budget(n, false));
+        assert!(renderer_budget(n, true) + (n - 1) * renderer_budget(n, false) <= 160);
+    }
+}
+// Resident-set quotas on the dedicated environment only. Some
 // sandboxed children do not grant SET_QUOTA. Never change their ACLs, trim
 // working sets on a timer or try to control other Edge instances.
-fn cap_webview(pid: u32, kind: COREWEBVIEW2_PROCESS_KIND, purpose: Purpose) {
-    let budget = match kind {
+fn webview_budget(kind: COREWEBVIEW2_PROCESS_KIND, purpose: Purpose) -> Option<usize> {
+    Some(match kind {
         COREWEBVIEW2_PROCESS_KIND_BROWSER => 52,
         // Allow more room for hot search scripts under the aggregate cap.
         COREWEBVIEW2_PROCESS_KIND_RENDERER if purpose == Purpose::Search => 64,
         COREWEBVIEW2_PROCESS_KIND_RENDERER => 46,
+        // The compositor is a GPU process even when it uses software rasterization.
+        COREWEBVIEW2_PROCESS_KIND_GPU if purpose == Purpose::YouTube => 64,
+        COREWEBVIEW2_PROCESS_KIND_GPU if purpose.heavy() => 40,
         COREWEBVIEW2_PROCESS_KIND_GPU => 24,
+        COREWEBVIEW2_PROCESS_KIND_UTILITY if purpose.heavy() => 20,
         COREWEBVIEW2_PROCESS_KIND_UTILITY => 18,
-        _ => return,
-    };
+        _ => return None,
+    })
+}
+fn cap_webview(pid: u32, budget: usize) {
     unsafe {
         let handle = OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA,
@@ -1031,12 +1318,13 @@ fn signal(view: &Weak<View>, msg: &'static str) {
     }
 }
 fn over_budget(purpose: Purpose, usage: Usage, scripts: usize) -> bool {
-    // Private commit and resident pages overlap; these are two ceilings, not additive.
-    let limit = match purpose {
-        Purpose::Check => 350,
-        _ => 400,
-    } * crate::isolation::MIB;
-    usage.private.max(usage.working).saturating_add(scripts) > limit
+    use crate::isolation::MIB;
+    // Private commit also counts pages that are not resident. Keep an independent
+    // backstop for JS-heavy pages, without increasing the resident memory limit.
+    let resident = if purpose == Purpose::Check { 350 } else { 400 } * MIB;
+    let commit = if purpose.heavy() { 560 * MIB } else { resident };
+    usage.working.saturating_add(scripts) > resident
+        || usage.private.saturating_add(scripts) > commit
 }
 #[test]
 fn page_budgets_include_host_and_script_worker() {
@@ -1047,24 +1335,45 @@ fn page_budgets_include_host_and_script_worker() {
     };
     for p in [
         Purpose::Embed,
+        Purpose::App,
+        Purpose::SavedApp,
         Purpose::Search,
         Purpose::YouTube,
         Purpose::Discussion,
         Purpose::Mail,
-        Purpose::Site,
+        Purpose::Handoff,
     ] {
         assert!(!over_budget(p, at, 0));
         assert!(over_budget(p, at, 1));
-        assert!(over_budget(
-            p,
-            Usage {
-                private: 401 * MIB,
-                working: 100 * MIB
-            },
-            0
-        ));
+        assert_eq!(
+            !p.heavy(),
+            over_budget(
+                p,
+                Usage {
+                    private: 401 * MIB,
+                    working: 100 * MIB
+                },
+                0
+            )
+        );
     }
     assert!(over_budget(Purpose::Check, at, 0));
+    assert!(over_budget(
+        Purpose::App,
+        Usage {
+            private: 560 * MIB,
+            working: 200 * MIB
+        },
+        1
+    ));
+    assert!(over_budget(
+        Purpose::SavedApp,
+        Usage {
+            private: 50 * MIB,
+            working: 401 * MIB
+        },
+        0
+    ));
 }
 fn bounds(s: Screen, purpose: Purpose) -> Bounds {
     let top = s.bar()
@@ -1085,6 +1394,75 @@ pub(super) fn close_button(s: Screen) -> RECT {
 }
 pub(super) fn resume_button(s: Screen) -> RECT {
     rect(s.w - s.px(302), s.bar() + s.px(6), s.px(166), s.px(34))
+}
+// A top-level Cloudflare interstitial hands off to the actual site in the
+// same temporary profile. Standalone form widgets still use the smaller Check view.
+fn panel_for(url: &Url, widget: Option<&str>) -> Purpose {
+    if widget == Some(SHORTS) && shorts_url(url.as_str()).is_some() {
+        Purpose::YouTube
+    } else if url.domain().is_some_and(google_search) {
+        Purpose::Search
+    } else if matches!(widget, Some(net::COMPAT | "Cloudflare")) {
+        Purpose::App
+    } else {
+        Purpose::Check
+    }
+}
+#[test]
+fn interactive_login_stays_on_the_same_site() {
+    let root = allowed("https://www.faceit.com/en").unwrap().origin();
+    let login = "https://accounts.faceit.com/";
+    assert!(!Purpose::Handoff.permits(&root, login)); // Human MCP handoff is still exact-host.
+    assert!(Purpose::SavedApp.persistent(true).is_none());
+    for p in [Purpose::App, Purpose::SavedApp] {
+        assert!(p.permits(&root, login));
+        assert!(p.permits(
+            &allowed(login).unwrap().origin(),
+            "https://www.faceit.com/en"
+        ));
+        for target in [
+            "https://faceit.com.evil.org/",
+            "https://notfaceit.com/",
+            "http://accounts.faceit.com/",
+            "https://accounts.faceit.com:8443/",
+            "https://www.faceit.com@other.com/",
+        ] {
+            assert!(!p.permits(&root, target));
+        }
+        for suffix in ["github.io", "co.uk", "com"] {
+            let from = allowed(&format!("https://first.{suffix}/"))
+                .unwrap()
+                .origin();
+            assert!(!p.permits(&from, &format!("https://second.{suffix}/")));
+        }
+    }
+}
+#[test]
+fn temporary_app_scope() {
+    let url = allowed("https://www.example.org/start").unwrap();
+    let origin = url.origin();
+    for marker in [net::COMPAT, "Cloudflare"] {
+        let p = panel_for(&url, Some(marker));
+        assert!(p == Purpose::App);
+        assert!(p.persistent(false).is_none());
+        assert!(p.persistent(true).is_none());
+        assert!(p.permits(&origin, "https://www.example.org/next"));
+        for target in [
+            "https://www.example.org.invalid/",
+            "https://accounts.google.com/",
+            "http://www.example.org/",
+            "file:///a",
+        ] {
+            assert!(!p.permits(&origin, target));
+        }
+    }
+    assert!(panel_for(&url, Some("Cloudflare Turnstile")) == Purpose::Check);
+    assert!(
+        panel_for(
+            &allowed("https://www.google.com/sorry/").unwrap(),
+            Some("reCAPTCHA")
+        ) == Purpose::Search
+    );
 }
 pub(super) fn launch_button(s: Screen) -> RECT {
     rect(
@@ -1108,6 +1486,23 @@ impl Browser {
             .as_ref()
             .is_some_and(|v| v.purpose == Purpose::Embed)
     }
+    pub(super) fn app_shell(&self) -> bool {
+        self.page.as_ref().and_then(|p| p.widget.as_deref()) == Some(net::COMPAT)
+    }
+    pub(super) fn can_try_app(&self) -> bool {
+        self.challenge.is_none()
+            && !self.loading
+            && allowed(self.url()).is_some()
+            && !self.has_challenge()
+            && !self.current_media()
+    }
+    pub(super) fn try_app(&mut self) {
+        if self.can_try_app()
+            && let Some(url) = allowed(self.url())
+        {
+            self.start_view(url, Purpose::App);
+        }
+    }
     pub(super) fn has_challenge(&self) -> bool {
         !self.loading
             && self.page.as_ref().is_some_and(|p| p.widget.is_some())
@@ -1120,15 +1515,8 @@ impl Browser {
         let Some(url) = allowed(self.url()) else {
             return;
         };
-        let google = url.domain().is_some_and(google_search);
-        self.start_view(
-            url,
-            if google {
-                Purpose::Search
-            } else {
-                Purpose::Check
-            },
-        );
+        let purpose = panel_for(&url, self.page.as_ref().and_then(|p| p.widget.as_deref()));
+        self.start_view(url, purpose);
     }
     pub(super) fn official_video(&mut self) {
         self.official_at(0);
@@ -1176,7 +1564,7 @@ impl Browser {
                 Purpose::YouTube
             }
             Some("mail.google.com") => Purpose::Mail,
-            _ => Purpose::Site,
+            _ => Purpose::SavedApp,
         };
         self.start_view(url, purpose);
     }
@@ -1237,7 +1625,7 @@ impl Browser {
                 self.resize_view();
                 self.notice = None
             }
-            _ if purpose.profile().is_some() => self.alert(UNAVAILABLE),
+            _ if purpose.profile().is_some() || !self.has_challenge() => self.alert(UNAVAILABLE),
             _ => self.notice = Some(UNAVAILABLE),
         }
         self.redraw()
@@ -1262,6 +1650,11 @@ impl Browser {
         };
         let follow = v.follow.borrow_mut().take();
         if let Some(dest) = follow {
+            // A same-site target=_blank stays in this profile, without creating
+            // a second window or losing the current authentication flow.
+            if v.purpose.interactive() && v.navigate(&dest) {
+                return;
+            }
             self.close_challenge();
             if let Some((url, purpose)) = account_target(&dest) {
                 self.start_view(url, purpose)
@@ -1277,16 +1670,19 @@ impl Browser {
             return;
         }
         let elapsed = v.started.elapsed().as_secs();
-        if let Ok(usage) = v.sample() {
-            v.usage.set(usage);
-        }
-        if unsafe { GetFocus() } != self.address && read_text(self.address) != v.origin() {
-            set_text(self.address, &v.origin())
+        let usage = v.sample();
+        if unsafe { GetFocus() } != self.address {
+            let address = v.current.borrow();
+            if read_text(self.address) != *address {
+                set_text(self.address, &address);
+            }
         }
         let is_check = matches!(v.purpose, Purpose::Check | Purpose::Search);
         let reason = if is_check && v.touched.get().elapsed().as_secs() >= IDLE {
             Some("Приватная панель закрыта после пяти минут бездействия.")
-        } else if over_budget(v.purpose, v.usage.get(), crate::script::script_bytes()) {
+        } else if usage
+            .is_ok_and(|usage| over_budget(v.purpose, usage, crate::script::script_bytes()))
+        {
             Some("Панель закрыта: превышен лимит памяти.")
         } else if elapsed >= START_TIMEOUT && v.controller.borrow().is_none() {
             Some(UNAVAILABLE)
@@ -1296,7 +1692,7 @@ impl Browser {
         if let Some(msg) = reason {
             self.close_challenge();
             self.notice = (!msg.is_empty()).then_some(msg);
-            if !is_check && !msg.is_empty() {
+            if !is_check && !msg.is_empty() && !(self.has_challenge() && self.notice.is_some()) {
                 unsafe {
                     MessageBoxW(
                         self.hwnd,
@@ -1350,7 +1746,7 @@ fn private_tabs_never_choose_a_disk_profile() {
         Purpose::Mail,
         Purpose::YouTube,
         Purpose::Discussion,
-        Purpose::Site,
+        Purpose::Handoff,
         Purpose::Check,
         Purpose::Embed,
     ] {
@@ -1381,10 +1777,11 @@ fn persistent_profiles_are_explicit() {
     assert_eq!(Purpose::Embed.profile(), None);
     assert_eq!(Purpose::Mail.profile(), Some("Google"));
     assert_eq!(Purpose::YouTube.profile(), Purpose::Mail.profile());
-    assert_ne!(Purpose::Site.profile(), Purpose::Mail.profile());
+    assert_ne!(Purpose::SavedApp.profile(), Purpose::Mail.profile());
+    assert_eq!(Purpose::Handoff.profile(), None);
     let origin = allowed("https://example.org").unwrap().origin();
-    assert!(!Purpose::Site.permits(&origin, "https://accounts.google.com/"));
-    assert!(Purpose::Site.permits(&origin, "https://example.org/user"));
+    assert!(!Purpose::Handoff.permits(&origin, "https://accounts.google.com/"));
+    assert!(Purpose::Handoff.permits(&origin, "https://example.org/user"));
 }
 
 #[test]
@@ -1477,7 +1874,7 @@ fn normal_webviews_start_under_the_browser_bar() {
         for purpose in [
             Purpose::Search,
             Purpose::Mail,
-            Purpose::Site,
+            Purpose::Handoff,
             Purpose::YouTube,
         ] {
             assert_eq!(bounds(s, purpose).top, s.bar());
@@ -1498,4 +1895,51 @@ fn writing_comments_uses_google_profile_not_guest_embed() {
     assert!(purpose.permits(&origin, "https://accounts.google.com/ServiceLogin"));
     assert!(!purpose.permits(&origin, "https://m.youtube.com.example.org/watch"));
     assert!(!purpose.permits(&origin, "https://mail.google.com/"));
+}
+
+#[test]
+fn steam_login_is_scoped_to_the_interactive_flow() {
+    let login = "https://steamcommunity.com/oauth/loginform/?goto=%2Foauth%2Flogin";
+    let face = allowed("https://www.faceit.com/en").unwrap().origin();
+    for p in [Purpose::App, Purpose::SavedApp] {
+        assert!(p.permits(&face, login));
+        assert!(p.permits(&face, "https://steamcommunity.com/openid/login"));
+        assert!(p.permits(&face, "https://accounts.faceit.com/callback"));
+        assert!(!p.permits(&allowed("https://example.org/").unwrap().origin(), login));
+        for bad in [
+            "http://steamcommunity.com/login/",
+            "https://steamcommunity.com:444/login/",
+            "https://steamcommunity.com.evil.org/oauth/login",
+            "https://steamcommunity.com/oauth-other",
+            "https://steamcommunity.com/market/",
+        ] {
+            assert!(!p.permits(&face, bad));
+        }
+    }
+    assert!(!Purpose::Handoff.permits(&face, login));
+    assert!(!Purpose::Check.permits(&face, login));
+}
+
+#[test]
+fn shorts_only_opens_the_official_feed() {
+    for host in ["m.youtube.com", "www.youtube.com", "youtube.com"] {
+        let url = shorts_url(&format!("https://{host}/shorts/01234_a-Bcd?hl=en")).unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://www.youtube.com/shorts/01234_a-Bcd?hl=en"
+        );
+        assert!(panel_for(&url, Some(SHORTS)) == Purpose::YouTube);
+    }
+    assert!(shorts_url("https://youtube.com/shorts/").is_some());
+    for url in [
+        "http://youtube.com/shorts",
+        "https://www.youtube.com.evil.com/shorts",
+        "https://youtube.com:8080/shorts",
+        "https://user@youtube.com/shorts",
+        "https://www.youtube.com/shorts/abc",
+        "https://youtube.com/watch?v=abcdefghijk",
+        "https://youtube.com/shorts/abcdefghijk/extra",
+    ] {
+        assert!(shorts_url(url).is_none(), "{url}");
+    }
 }

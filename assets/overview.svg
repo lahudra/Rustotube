@@ -8,8 +8,10 @@
     <path d="M0 188L166 219 288 198 370 212 444 192 512 209 684 191 900 228 1140 196V268H0" fill="#26384d"/>
     <path d="M0 207L98 218 166 215 270 236 423 209 515 223 650 203 832 228 1041 219 1140 186V268H0" fill="#1d2d42"/>
     <path d="M0 230L112 244 206 232 376 253 615 222 911 256 1140 215V268H0" fill="#152132"/>
-    <g transform="translate(44 63)">
-      <path fill="#83bcf3" d="M0 26L74 0 25 36Z"/><path fill="#397ec3" d="M74 0L58 56 31 42Z"/><path fill="#2a5e95" d="M25 36L74 0 31 42 34 59Z"/><path fill="#a6d3ff" d="M31 42L42 48 34 59Z"/>
+    <g transform="translate(40 49) scale(.66)">
+  <path fill="#3463bb" d="M40 60H79L114 113H94C83 113 77 110 70 101Z"/>
+  <path fill="#408bdb" d="M10 116 30 49Q32 37 43 34L65 27 47 89Q39 116 10 116Z"/>
+  <path fill="#50c9bf" d="M11 60C20 27 43 10 73 10 104 10 120 28 114 52 110 71 95 84 72 84L54 60H75C93 60 97 35 75 35 51 35 30 44 11 60Z"/>
     </g>
     <text x="138" y="116" fill="#f5f9ff" font-size="61" letter-spacing="-2" font-weight="600">Rustotube</text>
     <text x="47" y="163" fill="#bfcee2" font-size="21">A Rust browser for agents and people.</text>

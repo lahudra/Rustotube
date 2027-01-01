@@ -21,6 +21,9 @@ struct Query {
     kind: &'static str,
     reply: SyncSender<bool>,
 }
+pub fn enabled() -> bool {
+    ENABLED.load(Relaxed)
+}
 pub fn toggle() {
     ENABLED.fetch_xor(true, Relaxed);
 }

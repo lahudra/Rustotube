@@ -83,6 +83,7 @@ fn run(url: Url) -> i32 {
         if hwnd.is_null() {
             return 1;
         }
+        let _icons = window_icons(hwnd);
         let result = manual_loop(hwnd, &mut s, url);
         DestroyWindow(hwnd);
         finish();
@@ -118,7 +119,7 @@ fn manual_loop(hwnd: HWND, s: &mut Screen, url: Url) -> i32 {
             SendMessageW(item, WM_SETFONT, fonts.get(s.px(15), 0) as usize, 0);
         }
         EnableWindow(done, 0);
-        let (url, purpose) = account_target(url.as_str()).unwrap_or((url, Purpose::Site));
+        let (url, purpose) = account_target(url.as_str()).unwrap_or((url, Purpose::Handoff));
         let Ok(view) = View::create(hwnd, *s, url, purpose, 0, true) else {
             return 1;
         };

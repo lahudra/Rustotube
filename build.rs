@@ -19,13 +19,13 @@ fn main() {
     ] {
         println!("cargo:rustc-link-arg=/DELAYLOAD:{dll}.dll");
     }
-    println!("cargo:rerun-if-changed=assets/plane.ico");
+    println!("cargo:rerun-if-changed=assets/rustotube.ico");
     println!("cargo:rerun-if-changed=assets/dialogs.rc");
     println!("cargo:rerun-if-changed=assets/app.manifest");
     winresource::WindowsResource::new()
         .set("ProductName", "Rustotube")
         .set("FileDescription", "Rustotube")
-        .set_icon("assets/plane.ico")
+        .set_icon("assets/rustotube.ico")
         .append_rc_content(include_str!("assets/dialogs.rc"))
         .set_manifest_file("assets/app.manifest")
         .compile()

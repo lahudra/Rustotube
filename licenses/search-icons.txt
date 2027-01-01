@@ -1,0 +1,4 @@
+Search provider marks, embedded for identification in the search selector only.
+Google: https://www.google.com/images/branding/googleg/1x/googleg_standard_color_128dp.png
+DuckDuckGo (including Lite): https://duckduckgo.com/assets/icons/meta/DDG-icon_256x256.png
+Resized for the desktop interface. The marks belong to their respective owners.
