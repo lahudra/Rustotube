@@ -1,29 +1,27 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1140" height="268" viewBox="0 0 1140 268" role="img" aria-labelledby="title note">
-  <title id="title">Rustotube · A browser for agents and people</title>
-  <desc id="note">Compact MCP after a form edit. Two changed rows took 23 tokens, versus 144 for the full 15-control snapshot.</desc>
-  <defs><clipPath id="frame"><rect width="1140" height="268" rx="20"/></clipPath></defs>
-  <g clip-path="url(#frame)" font-family="Segoe UI, Arial, sans-serif">
-    <path fill="#10151f" d="M0 0h1140v268H0z"/>
-    <circle cx="469" cy="217" r="33" fill="#bcdaff"/>
-    <path d="M0 188L166 219 288 198 370 212 444 192 512 209 684 191 900 228 1140 196V268H0" fill="#26384d"/>
-    <path d="M0 207L98 218 166 215 270 236 423 209 515 223 650 203 832 228 1041 219 1140 186V268H0" fill="#1d2d42"/>
-    <path d="M0 230L112 244 206 232 376 253 615 222 911 256 1140 215V268H0" fill="#152132"/>
-    <g transform="translate(40 49) scale(.66)">
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="232" viewBox="0 0 1080 232" role="img" aria-labelledby="title desc">
+  <title id="title">Rustotube</title>
+  <desc id="desc">The Rustotube mark above moonlit hills. A Windows browser with an isolated MCP session.</desc>
+  <defs>
+    <linearGradient id="sky" x2="1" y2=".4"><stop stop-color="#0c182b"/><stop offset=".55" stop-color="#142b4b"/><stop offset="1" stop-color="#355589"/></linearGradient>
+    <linearGradient id="moon" x2="0" y2="1"><stop stop-color="#f8fffc"/><stop offset="1" stop-color="#99d1ff"/></linearGradient>
+    <clipPath id="frame"><rect width="1080" height="232" rx="22"/></clipPath>
+  </defs>
+  <g clip-path="url(#frame)" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+    <rect width="1080" height="232" fill="url(#sky)"/>
+    <g fill="#c5efff"><circle cx="642" cy="70" r="2"/><circle cx="694" cy="24" r="1.3"/><circle cx="763" cy="48" r="1.6"/><circle cx="545" cy="96" r="1.4"/><circle cx="812" cy="20" r="1"/><circle cx="1012" cy="68" r="2"/><circle cx="1047" cy="27" r="1.4"/><circle cx="970" cy="26" r="1"/><circle cx="684" cy="108" r="1.2"/></g>
+    <circle cx="883" cy="111" r="72" fill="url(#moon)"/>
+    <path d="M520 192L620 143 675 157 769 86 875 150 1002 100 1080 123V232H520Z" fill="#57739e"/>
+    <path d="M704 135L769 86 820 117 780 106 768 118 752 111Z" fill="#bcd4ed"/>
+    <path d="M483 214L670 147 727 169 801 129 895 165 1008 125 1080 151V232H483Z" fill="#325379"/>
+    <path d="M284 232L568 158 702 190 774 172 848 187 1012 144 1080 166V232Z" fill="#213d5d"/>
+    <path d="M0 194C162 208 202 241 425 202S659 216 805 196 942 169 1080 200V232H0Z" fill="#0d213b"/>
+    <path d="M815 186Q925 183 851 200T950 232H814Q751 214 834 200T815 186" fill="#83c9de"/>
+    <g transform="translate(43 47) scale(.75)">
   <path fill="#3463bb" d="M40 60H79L114 113H94C83 113 77 110 70 101Z"/>
   <path fill="#408bdb" d="M10 116 30 49Q32 37 43 34L65 27 47 89Q39 116 10 116Z"/>
   <path fill="#50c9bf" d="M11 60C20 27 43 10 73 10 104 10 120 28 114 52 110 71 95 84 72 84L54 60H75C93 60 97 35 75 35 51 35 30 44 11 60Z"/>
     </g>
-    <text x="138" y="116" fill="#f5f9ff" font-size="61" letter-spacing="-2" font-weight="600">Rustotube</text>
-    <text x="47" y="163" fill="#bfcee2" font-size="21">A Rust browser for agents and people.</text>
-    <rect x="555" y="34" width="540" height="193" rx="14" fill="#101823" stroke="#3b4b61"/>
-    <circle cx="580" cy="62" r="5" fill="#72d7b1"/>
-    <text x="596" y="68" fill="#becfe4" font-size="16" font-weight="600">MCP  /  compact</text>
-    <text x="1070" y="68" fill="#88c4ff" font-size="16" text-anchor="end">Selenium web form</text>
-    <path stroke="#2b394a" d="M555 86h540"/>
-    <g font-family="Consolas, monospace" fill="#f0f4fe" font-size="16"><text x="578" y="115" fill="#869cba">v2</text>
-      <text x="578" y="142"><tspan fill="#89bffd">2.2</tspan> text Text input my-text <tspan fill="#72d7b1">test</tspan></text>
-      <text x="578" y="167"><tspan fill="#89bffd">2.9</tspan> checkbox Default checkbox my-check <tspan fill="#72d7b1">checked</tspan></text>
-    </g>
-    <text x="578" y="204" fill="#a1b6cf" font-size="16"><tspan fill="#72d7b1" font-weight="600">23 tokens</tspan> for the edit  ·  144 for a fresh snapshot</text>
+    <text x="152" y="121" fill="#f5f9ff" font-size="74" letter-spacing="-2.5" font-weight="700">Rustotube</text>
+    <text x="53" y="171" fill="#d1e5fb" font-size="27">A Windows browser with MCP</text>
   </g>
 </svg>
