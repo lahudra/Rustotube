@@ -140,7 +140,7 @@ impl Browser {
             || self.find
             || self.challenge.is_some()
             || self.current_media()
-            || self.screen.full
+            || self.screen.fullscreen()
         {
             None
         } else if f == self.address {

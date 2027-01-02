@@ -54,14 +54,18 @@ pub struct Screen {
     pub dpi: i32,
     pub tabs: usize,
     pub full: bool,
+    pub window_full: bool,
     pub clean: bool,
 }
 impl Screen {
     pub fn px(self, v: i32) -> i32 {
         (v * self.dpi + 48 * v.signum()) / 96
     }
+    pub fn fullscreen(self) -> bool {
+        self.full || self.window_full
+    }
     pub fn bar(self) -> i32 {
-        if self.full {
+        if self.fullscreen() {
             return 0;
         }
         self.px(if self.tabs > 1 { 94 } else { 60 })
@@ -154,20 +158,23 @@ impl Screen {
         )
     }
     pub fn hit(self, x: i32, y: i32, home: bool) -> Action {
-        for a in [
-            Close, Minimize, Maximize, Back, Forward, Refresh, Home, Address, Find, NewTab, Menu,
-        ] {
-            if inside(self.area(a), x, y) {
-                return a;
-            }
-        }
-        if self.tabs > 1 {
-            for i in 0..self.tabs {
-                if inside(self.area(CloseTab(i)), x, y) {
-                    return CloseTab(i);
+        if !self.fullscreen() {
+            for a in [
+                Close, Minimize, Maximize, Back, Forward, Refresh, Home, Address, Find, NewTab,
+                Menu,
+            ] {
+                if inside(self.area(a), x, y) {
+                    return a;
                 }
-                if inside(self.area(Tab(i)), x, y) {
-                    return Tab(i);
+            }
+            if self.tabs > 1 {
+                for i in 0..self.tabs {
+                    if inside(self.area(CloseTab(i)), x, y) {
+                        return CloseTab(i);
+                    }
+                    if inside(self.area(Tab(i)), x, y) {
+                        return Tab(i);
+                    }
                 }
             }
         }
@@ -561,6 +568,7 @@ mod tests {
             let s = Screen {
                 clean: false,
                 full: false,
+                window_full: false,
                 dpi,
                 w: 604 * dpi / 96,
                 h: 540 * dpi / 96,

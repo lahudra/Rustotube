@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/lahudra/Rustotube/releases/download/v0.16.0/Rustotube.exe">Download 0.16.0 · Windows 11 x64</a></strong> &nbsp; · &nbsp;
+  <strong><a href="https://github.com/lahudra/Rustotube/releases/download/v0.16.1/Rustotube.exe">Download 0.16.1 · Windows 11 x64</a></strong> &nbsp; · &nbsp;
   <a href="mcp.example.json">MCP config</a> &nbsp; · &nbsp;
   <a href="#memory-and-performance">Benchmarks</a> &nbsp; · &nbsp;
   <a href="#desktop-browser">Desktop</a> &nbsp; · &nbsp;
@@ -178,7 +178,7 @@ The window starts maximized. Type a URL, a search query, `yt` or `yt rust progra
 | Seek with a preview | Drag the timeline, release to seek once, or press `Esc` to cancel |
 | Native player: pause, mute, seek | `Space`, `M`, `Left` or `Right` |
 | Native player: speed and quality, captions, mini-player | `S`, `C`, `I` |
-| Full screen / leave full screen | `F11` / `Esc` |
+| Borderless full screen (browser, site panel or player) | `F11` to toggle; `Esc` to restore |
 | In-app help | `F1` |
 
 The desktop theme is stored in `%LOCALAPPDATA%\Rustotube\theme.txt`. System mode follows the Windows app preference and uses dark chrome on YouTube, including during navigation. Explicit Light and Dark choices override it. This does not recolor arbitrary websites.
@@ -189,11 +189,13 @@ There are no default pins. The five optional shortcuts are stored as **plain nam
 
 **Choose a language.** On a native YouTube page select **… → YouTube · English** or **YouTube · Русский**. The language follows in-site links; `?hl=en` also works for direct entry. Page titles and comments stay in the language their authors used.
 
+**Desktop after sign-in.** YouTube opens on `www.youtube.com`. Selecting a regular video from subscriptions, history or the account feed closes the panel and requests native playback. Only the validated video ID is passed on, not account cookies. The native player needs a publicly available track. For a video that requires your account, use **… → Открыть с профилем сайта** on its watch page to open it explicitly in the official desktop player.
+
 **Shorts.** Choose **Shorts** in the sidebar, open a Shorts search card or paste a `youtube.com/shorts/<id>` link. The official feed runs inside the tab with the Google profile, or a temporary session in private browsing. Scroll over the video or use **↑ / ↓**. With automatic panels disabled, choose **YouTube Shorts →** to start the feed manually. Unlike the native public watch view, Google can associate activity in this panel with your signed-in account.
 
 **Read only when you scroll.** A native watch page keeps a small cursor, not the full discussion. Scrolling near the description requests up to 20 public comments. Choose **Show more comments** for another batch, up to 60 per page. Initials are drawn locally. No comment avatars, reply trees or signed-in cookies are fetched by the preview. This relies on a changing YouTube response format; some videos have no accessible discussion.
 
-**Write as yourself.** Select **Add a comment on YouTube ↗**. Rustotube stops native playback and opens the official mobile watch page in the Google profile (temporary in a private tab). This writing panel mutes playback and blocks video CDN streams and recommendation thumbnails. Scroll down and open the comments there to post. YouTube controls sign-in, permissions and moderation. The preview does not post on your behalf or automatically refresh.
+**Write as yourself.** Select **Add a comment on YouTube ↗**. Rustotube stops native playback and opens the official desktop watch page in the Google profile (temporary in a private tab). This writing panel mutes playback and blocks video CDN streams and recommendation thumbnails. Scroll down and open the comments there to post. YouTube controls sign-in, permissions and moderation. The preview does not post on your behalf or automatically refresh.
 
 - The native YouTube view reads public HTML and metadata. It shows search, topics, available thumbnails, a guest library, a watch page and related videos. It does not invent a personalized feed when YouTube supplies none. Guest history, subscriptions and saved videos are local to the window.
 - Selecting a result requests playback in the page, not in an external application. The native player uses bounded range reads, one decoder at a time, a dark translucent control strip, an in-window mini-player, 0.25–2× playback speed and SRT/VTT captions. Auto quality favors up to 1080p. Drag the slider next to the speaker to set native volume (default 35%, saved across videos and restarts). Explicit choices depend on available tracks and codecs, up to 2160p. No DRM or signature deciphering is implemented.

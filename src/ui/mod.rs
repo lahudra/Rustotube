@@ -659,8 +659,14 @@ impl Browser {
         );
         self.start_view(url, purpose);
     }
+    fn visit_result(&mut self, url: String, play: bool) {
+        self.visit(url);
+        if play && self.loading {
+            self.play_requested = Some(self.url().to_owned());
+        }
+    }
     fn visit(&mut self, url: String) {
-        let url = self.localize(url);
+        let url = self.localize(challenge::desktop_redirect(&url).unwrap_or(url));
         self.tabs[self.active].stopped = false;
         let jump = !self.failed
             && !self.loading
@@ -1282,11 +1288,9 @@ impl Browser {
                 }
             }
             Action::Link(id) if self.discussion().is_some_and(|c| c.write == id) => {
-                if let Some(mut uri) = self.link(id).and_then(|s| url::Url::parse(&s).ok())
+                if let Some(uri) = self.link(id).and_then(|s| url::Url::parse(&s).ok())
                     && uri.domain() == Some("www.youtube.com")
-                    && uri.set_host(Some("m.youtube.com")).is_ok()
                 {
-                    uri.query_pairs_mut().append_pair("app", "m");
                     self.start_view(uri, challenge::Purpose::Discussion);
                 }
             }
@@ -1376,10 +1380,7 @@ impl Browser {
                 } else if let Some(url) = self.link(id) {
                     let play =
                         self.video_search() && url.starts_with("https://www.youtube.com/watch?v=");
-                    self.visit(url);
-                    if play && self.loading {
-                        self.play_requested = Some(self.url().to_owned())
-                    }
+                    self.visit_result(url, play);
                 }
             }
         }

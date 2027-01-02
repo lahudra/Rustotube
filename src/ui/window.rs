@@ -46,12 +46,16 @@ fn delete_word(edit: HWND) {
 }
 impl Browser {
     fn key(&mut self, k: u16) -> bool {
+        if k == VK_F11 {
+            self.toggle_window();
+            return true;
+        }
         if k == VK_ESCAPE && self.scrubbing() {
             self.finish_seek(false);
             return true;
         }
-        if k == VK_ESCAPE && self.screen.full {
-            self.exit_full();
+        if k == VK_ESCAPE && self.screen.fullscreen() {
+            self.leave_window();
             return true;
         }
         if k == VK_ESCAPE && self.challenge.is_some() {
@@ -67,6 +71,12 @@ impl Browser {
         }
         let ctrl = down(VK_CONTROL);
         let alt = down(VK_MENU);
+        if self.screen.window_full
+            && (matches!(k, VK_F6 | VK_F3 | VK_TAB)
+                || ctrl && matches!(k, VK_L | VK_K | VK_F | VK_T | VK_N | VK_P))
+        {
+            self.leave_window();
+        }
         if self.screen.full && (ctrl || alt || matches!(k, VK_F6 | VK_TAB)) {
             self.exit_full();
         }
@@ -120,8 +130,6 @@ impl Browser {
             }
         } else {
             match k {
-                VK_ESCAPE if self.screen.full => self.exit_full(),
-                VK_F11 => self.toggle_full(),
                 VK_I if !editing && self.current_media() => self.minimize_video(),
                 VK_I if !editing && self.modes.mini => self.restore_video(),
                 VK_F1 => self.visit(GUIDE.into()),
@@ -216,7 +224,7 @@ impl Browser {
                 }
                 let (x, y) = (pt.x, pt.y);
                 let s = self.screen;
-                if s.full {
+                if s.fullscreen() {
                     return Some(HTCLIENT as isize);
                 }
                 let margin = s.px(6);
@@ -716,6 +724,12 @@ pub fn run() {
             {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+                continue;
+            }
+            if msg.message == WM_KEYDOWN
+                && msg.wParam == VK_F11 as usize
+                && msg.lParam & (1 << 30) != 0
+            {
                 continue;
             }
             if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)

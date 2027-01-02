@@ -218,6 +218,57 @@ pub(super) fn shorts_url(uri: &str) -> Option<Url> {
     url.set_host(Some("www.youtube.com")).ok()?;
     Some(url)
 }
+// WebView2 already supplies its desktop Windows UA. Override explicit mobile
+// routing only on YouTube itself, never rewrite nested OAuth return values.
+pub(super) fn desktop_redirect(raw: &str) -> Option<String> {
+    if !raw.contains("youtube.com") {
+        return None;
+    }
+    let mut u = allowed(raw)?;
+    if !matches!(
+        u.domain()?,
+        "m.youtube.com" | "youtube.com" | "www.youtube.com"
+    ) {
+        return None;
+    }
+    let mobile = u.query_pairs().any(|(k, v)| k == "app" && v == "m");
+    if u.domain() == Some("www.youtube.com") && !mobile {
+        return None;
+    }
+    u.set_host(Some("www.youtube.com")).ok()?;
+    if mobile {
+        let pairs: Vec<_> = u
+            .query_pairs()
+            .filter(|(k, _)| k != "app")
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        u.query_pairs_mut()
+            .clear()
+            .extend_pairs(pairs)
+            .append_pair("app", "desktop");
+    }
+    Some(u.into())
+}
+// Only a public video ID crosses from the account panel to the native loader.
+fn watch_target(raw: &str) -> Option<String> {
+    let u = allowed(raw)?;
+    if !matches!(
+        u.domain()?,
+        "m.youtube.com" | "youtube.com" | "www.youtube.com"
+    ) || u.path() != "/watch"
+    {
+        return None;
+    }
+    let (_, id) = u.query_pairs().find(|(k, _)| k == "v")?;
+    crate::engine::youtube::valid(&id).then(|| format!("https://www.youtube.com/watch?v={id}"))
+}
+// A panel opened explicitly on a watch page (e.g. a members-only video)
+// may render that one video with the site's own account privileges. A new
+// selection in the same panel still goes to the public native player.
+fn native_selection(original: &Url, raw: &str) -> Option<String> {
+    let watch = watch_target(raw)?;
+    (watch_target(original.as_str()).as_ref() != Some(&watch)).then_some(watch)
+}
 const EMBED_HOST: &str = "player.rustotube.example";
 const EMBED_PAGE: &str = "https://player.rustotube.example/watch.html";
 // A private local document for the standard, privacy-enhanced YouTube iframe.
@@ -360,6 +411,7 @@ pub(super) struct View {
     blocked: Cell<bool>,
     follow: RefCell<Option<String>>,
     fullscreen: Cell<Option<bool>>,
+    in_full: Cell<bool>,
     touched: Cell<Instant>,
     hwnd: HWND,
     bounds: Cell<Bounds>,
@@ -466,6 +518,7 @@ impl View {
             blocked: Cell::new(false),
             follow: RefCell::new(None),
             fullscreen: Cell::new(None),
+            in_full: Cell::new(s.fullscreen()),
             touched: Cell::new(Instant::now()),
             bounds: Cell::new(bounds(s, purpose)),
             dark: Cell::new(false),
@@ -710,6 +763,9 @@ impl View {
                             let mut raw = PWSTR::null();
                             web.Source(&mut raw)?;
                             let path = take_pwstr(raw);
+                            if v.route_youtube(&path) {
+                                return Ok(());
+                            }
                             if v.purpose.permits(&v.original.origin(), &path) {
                                 if v.purpose.interactive() {
                                     v.current.replace(path);
@@ -743,6 +799,9 @@ impl View {
                         let Some(v) = weak.upgrade() else {
                             return args.SetCancel(true);
                         };
+                        if v.route_youtube(&uri) {
+                            return args.SetCancel(true);
+                        }
                         let account = allowed(&uri).is_some_and(|url| net::google_account(&url))
                             && !matches!(
                                 v.purpose,
@@ -813,6 +872,9 @@ impl View {
                             let mut uri = PWSTR::null();
                             a.Uri(&mut uri)?;
                             let dest = take_pwstr(uri);
+                            if v.route_youtube(&dest) {
+                                return Ok(());
+                            }
                             if allowed(&dest).is_some_and(|u| {
                                 matches!(v.purpose, Purpose::Search | Purpose::App)
                                     || (v.purpose == Purpose::SavedApp
@@ -922,6 +984,8 @@ impl View {
                     )),
                     &mut token,
                 )?;
+            }
+            if self.purpose != Purpose::Handoff {
                 let weak = Rc::downgrade(self);
                 c.add_AcceleratorKeyPressed(
                     &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
@@ -932,9 +996,14 @@ impl View {
                             args.KeyEventKind(&mut kind)?;
                             if kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
                                 && matches!(key, 122 | 27)
-                                && view.can_fullscreen()
                             {
-                                PostMessageW(view.hwnd, WM_KEYDOWN, key as usize, 0);
+                                let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+                                args.PhysicalKeyStatus(&mut status)?;
+                                if !status.WasKeyDown.as_bool()
+                                    && (key == 122 || view.in_full.get())
+                                {
+                                    PostMessageW(view.hwnd, WM_KEYDOWN, key as usize, 0);
+                                }
                                 if key == 122 {
                                     args.SetHandled(true)?;
                                 }
@@ -974,6 +1043,19 @@ impl View {
             Ok(())
         }
     }
+    // Handles both normal navigations and YouTube's pushState changes.
+    // Defer controller destruction until outside the synchronous COM callback.
+    fn route_youtube(&self, raw: &str) -> bool {
+        if !matches!(self.purpose, Purpose::YouTube | Purpose::Discussion) {
+            return false;
+        }
+        if let Some(dest) = native_selection(&self.original, raw).or_else(|| desktop_redirect(raw))
+        {
+            self.follow.replace(Some(dest));
+            return true;
+        }
+        false
+    }
     fn can_fullscreen(&self) -> bool {
         self.purpose == Purpose::Embed
             || (self.purpose == Purpose::YouTube
@@ -984,6 +1066,7 @@ impl View {
                     .is_some_and(|tail| tail.is_empty() || tail.starts_with("/shorts")))
     }
     pub fn resize(&self, s: Screen, frame: RECT, top: i32) {
+        self.in_full.set(s.fullscreen());
         self.bounds.set(if self.purpose == Purpose::Embed {
             let width = (frame.right - frame.left).max(1);
             let height = (frame.bottom - frame.top).max(1);
@@ -1539,7 +1622,7 @@ impl Browser {
             ("https://mail.google.com/mail/u/0/", Purpose::Mail)
         } else {
             (
-                "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fm.youtube.com%2F%3Fapp%3Dm",
+                "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F%3Fapp%3Ddesktop",
                 Purpose::YouTube,
             )
         };
@@ -1560,9 +1643,13 @@ impl Browser {
             return;
         };
         let purpose = match url.domain() {
-            Some("www.youtube.com" | "accounts.google.com" | "myaccount.google.com") => {
-                Purpose::YouTube
-            }
+            Some(
+                "www.youtube.com"
+                | "m.youtube.com"
+                | "youtube.com"
+                | "accounts.google.com"
+                | "myaccount.google.com",
+            ) => Purpose::YouTube,
             Some("mail.google.com") => Purpose::Mail,
             _ => Purpose::SavedApp,
         };
@@ -1650,9 +1737,20 @@ impl Browser {
         };
         let follow = v.follow.borrow_mut().take();
         if let Some(dest) = follow {
+            if matches!(v.purpose, Purpose::YouTube | Purpose::Discussion)
+                && let Some(watch) = native_selection(&v.original, &dest)
+            {
+                self.close_challenge();
+                self.visit_result(watch, true);
+                return;
+            }
             // A same-site target=_blank stays in this profile, without creating
             // a second window or losing the current authentication flow.
-            if v.purpose.interactive() && v.navigate(&dest) {
+            if (v.purpose.interactive()
+                || matches!(v.purpose, Purpose::YouTube | Purpose::Discussion)
+                    && allowed(&dest).is_some_and(|u| u.domain() == Some("www.youtube.com")))
+                && v.navigate(&dest)
+            {
                 return;
             }
             self.close_challenge();
@@ -1942,4 +2040,68 @@ fn shorts_only_opens_the_official_feed() {
     ] {
         assert!(shorts_url(url).is_none(), "{url}");
     }
+}
+
+#[test]
+fn desktop_links_preserve_context_without_rewriting_login_urls() {
+    assert_eq!(
+        desktop_redirect("https://m.youtube.com/feed/history?app=m&hl=en#x").as_deref(),
+        Some("https://www.youtube.com/feed/history?hl=en&app=desktop#x")
+    );
+    assert!(desktop_redirect("https://www.youtube.com/?app=desktop").is_none());
+    for bad in [
+        "https://accounts.google.com/?continue=https://m.youtube.com/",
+        "https://m.youtube.com.evil.org/watch?v=jNQXAC9IVRw",
+        "https://www.youtube.com:444/watch?v=jNQXAC9IVRw",
+        "http://m.youtube.com/watch?v=jNQXAC9IVRw",
+    ] {
+        assert!(desktop_redirect(bad).is_none());
+        assert!(watch_target(bad).is_none());
+    }
+}
+#[test]
+fn profile_watch_only_passes_valid_id() {
+    for host in ["www.youtube.com", "m.youtube.com", "youtube.com"] {
+        let page = format!("https://{host}/watch?list=private&v=jNQXAC9IVRw&app=m#t");
+        assert_eq!(
+            watch_target(&page).as_deref(),
+            Some("https://www.youtube.com/watch?v=jNQXAC9IVRw")
+        );
+    }
+    for page in [
+        "https://www.youtube.com/shorts/jNQXAC9IVRw",
+        "https://www.youtube.com/watch?v=bad",
+        "https://www.youtube.com/feed/history",
+    ] {
+        assert!(watch_target(page).is_none());
+    }
+}
+#[test]
+fn window_full_uses_the_whole_monitor_without_video_mode() {
+    let s = Screen {
+        dpi: 96,
+        w: 1920,
+        h: 1080,
+        tabs: 3,
+        window_full: true,
+        ..Default::default()
+    };
+    assert!(s.fullscreen() && !s.full);
+    assert_eq!(s.view(), 1080);
+    assert_eq!(bounds(s, Purpose::App).top, 0);
+    assert_eq!(s.hit(1900, 20, true), Action::None);
+}
+
+#[test]
+fn explicit_account_watch_does_not_loop_back_to_guest() {
+    let video = allowed("https://www.youtube.com/watch?v=jNQXAC9IVRw").unwrap();
+    let feed = allowed("https://www.youtube.com/feed/subscriptions").unwrap();
+    assert!(
+        native_selection(&video, "https://www.youtube.com/watch?hl=en&v=jNQXAC9IVRw").is_none()
+    );
+    assert!(native_selection(&video, "https://www.youtube.com/watch?v=abcdefghijk").is_some());
+    assert_eq!(
+        native_selection(&feed, video.as_str()).as_deref(),
+        Some(video.as_str())
+    );
 }

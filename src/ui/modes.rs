@@ -10,6 +10,16 @@ pub(super) struct Modes {
     hidden: bool,
 }
 impl Browser {
+    // F11 on a document hides the chrome, not the document's controls.
+    pub(super) fn toggle_window(&mut self) {
+        if self.screen.fullscreen() {
+            self.leave_window();
+        } else if self.current_media() || self.embedded() {
+            self.toggle_full();
+        } else {
+            self.enter_window(false);
+        }
+    }
     pub(super) fn toggle_full(&mut self) {
         if self.screen.full {
             return self.exit_full();
@@ -20,6 +30,12 @@ impl Browser {
         if !self.current_media() && !self.web_video() {
             return;
         }
+        if self.screen.window_full {
+            self.leave_window();
+        }
+        self.enter_window(true);
+    }
+    fn enter_window(&mut self, media: bool) {
         unsafe {
             let mut wp = WINDOWPLACEMENT {
                 length: size_of::<WINDOWPLACEMENT>() as _,
@@ -39,14 +55,17 @@ impl Browser {
             }
             let style = GetWindowLongW(self.hwnd, GWL_STYLE);
             self.modes.saved = Some((wp, style));
-            self.screen.full = true;
+            self.screen.full = media;
+            self.screen.window_full = !media;
             self.screen.clean = false;
             self.modes.last = Some(Instant::now());
             self.modes.pointer = cursor_position();
             let r = info.rcMonitor;
             ShowWindow(self.address, SW_HIDE);
             ShowWindow(self.search, SW_HIDE);
-            SetFocus(self.hwnd);
+            if self.challenge.is_none() || GetFocus() == self.address {
+                SetFocus(self.hwnd);
+            }
             SetWindowLongW(
                 self.hwnd,
                 GWL_STYLE,
@@ -54,7 +73,7 @@ impl Browser {
             );
             SetWindowPos(
                 self.hwnd,
-                HWND_TOPMOST,
+                if media { HWND_TOPMOST } else { HWND_TOP },
                 r.left,
                 r.top,
                 r.right - r.left,
@@ -64,12 +83,19 @@ impl Browser {
         }
         self.resize();
     }
+    // Stopping a decoder or leaving a profile must not cancel document F11.
     pub(super) fn exit_full(&mut self) {
+        if self.screen.full {
+            self.leave_window();
+        }
+    }
+    pub(super) fn leave_window(&mut self) {
         let Some((wp, style)) = self.modes.saved.take() else {
             return;
         };
         self.restore_pointer();
         self.screen.full = false;
+        self.screen.window_full = false;
         self.screen.clean = false;
         unsafe {
             self.fullscreen_layer(false);
